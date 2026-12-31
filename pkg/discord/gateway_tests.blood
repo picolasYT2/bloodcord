@@ -1,0 +1,194 @@
+namespace discord
+
+priv const HELLO: str = "{\"op\":10,\"d\":{\"heartbeat_interval\":40000}}"
+priv const READY_TEXT: str = "{\"op\":0,\"t\":\"READY\",\"s\":1,\"d\":{\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg\"}}"
+
+priv fn at(ms: u64) -> Now { Now { mono: ms, wall: 1_000_000_000 + ms } }
+
+/// A session with a connection open since `ms` that has said HELLO; what it answered.
+priv fn greeted(mut s: Session, ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    s.opened(at(ms))
+    let _ = s.receive(HELLO, at(ms), mut out)
+    out
+}
+
+priv fn up(mut s: Session, ms: u64) {
+    let _ = greeted(mut s, ms)
+    let out: Vec<str> = []
+    let _ = s.receive(READY_TEXT, at(ms), mut out)
+}
+
+test "HELLO is answered with IDENTIFY, which names this client honestly" {
+    let s = Session.new("tok\"en", 1)
+    let out = greeted(mut s, 0)
+    assert out.len() == 1
+    assert out[0].starts_with("{\"op\":2,\"d\":{\"token\":\"tok\\\"en\"")
+    assert out[0].contains("\"browser\":\"BloodCord\"")
+    assert !out[0].contains("Chrome") && !out[0].contains("capabilities")
+    assert std.json.Doc.parse(out[0])?.root().get("op").is_some()
+}
+
+test "a dropped session is resumed at the address READY gave" {
+    let s = Session.new("tok", 1)
+    assert s.url() == "wss://gateway.discord.gg/?encoding=json&v=9"
+    up(mut s, 0)
+    assert s.is_up() && s.can_resume()
+    assert s.closed(1006, at(70_000)) == End.Reconnect("conexión cerrada (1006)")
+    assert s.pause(at(70_000)) == 1000
+    assert s.url() == "wss://gateway-us-east1-b.discord.gg/?encoding=json&v=9"
+    let out = greeted(mut s, 71_000)
+    assert out == ["{\"op\":6,\"d\":{\"token\":\"tok\",\"session_id\":\"s1\",\"seq\":1}}"]
+}
+
+test "RESUMED brings the session up again" {
+    let s = Session.new("tok", 1)
+    up(mut s, 0)
+    let _ = s.pause(at(70_000))
+    let _ = greeted(mut s, 71_000)
+    assert !s.is_up()
+    let out: Vec<str> = []
+    let got = s.receive("{\"op\":0,\"t\":\"RESUMED\",\"s\":2,\"d\":{}}", at(71_100), mut out)
+    assert got == Got.Event { name: "RESUMED", data: "{}" }
+    assert s.is_up()
+}
+
+test "heartbeats carry the last sequence and one unanswered ends the connection" {
+    let s = Session.new("tok", 7)
+    up(mut s, 0)
+    let first = s.next_due()
+    assert first < 40_000
+    let out: Vec<str> = []
+    assert s.tick(at(first), mut out) == .None
+    assert out == ["{\"op\":1,\"d\":1}"]
+    let _ = s.receive("{\"op\":11}", at(first + 50), mut out)
+    assert s.tick(at(first + 40_000), mut out) == .None
+    assert out.len() == 2
+    assert s.tick(at(first + 80_000), mut out) == .Some(.Reconnect("se perdió la conexión"))
+}
+
+test "a heartbeat Discord asks for goes at once" {
+    let s = Session.new("tok", 7)
+    let _ = greeted(mut s, 0)
+    let out: Vec<str> = []
+    assert s.receive("{\"op\":1,\"d\":null}", at(10), mut out) == .Nothing
+    assert out == ["{\"op\":1,\"d\":null}"]
+}
+
+test "a gateway that never says HELLO or READY is given up" {
+    let s = Session.new("tok", 7)
+    s.opened(at(0))
+    let out: Vec<str> = []
+    assert s.tick(at(19_999), mut out) == .None
+    assert s.tick(at(20_000), mut out) == .Some(.Reconnect("Discord no respondió"))
+    let _ = greeted(mut s, 0)
+    assert s.tick(at(120_000), mut out) == .Some(.Reconnect("Discord no abrió la sesión"))
+}
+
+test "a session that is over makes way for a new one on the same connection" {
+    let s = Session.new("tok", 7)
+    up(mut s, 0)
+    let _ = s.pause(at(70_000))
+    let _ = greeted(mut s, 71_000)
+    let out: Vec<str> = []
+    assert s.receive("{\"op\":9,\"d\":false}", at(71_100), mut out) == .Nothing
+    assert out.len() == 1 && out[0].starts_with("{\"op\":2,")
+    // Refused again: this time it waits.
+    assert s.receive("{\"op\":9,\"d\":false}", at(71_200), mut out) is .Over(_)
+    assert s.pause(at(71_200)) >= 1500
+}
+
+test "a server asking to reconnect is obeyed at once when the session was up" {
+    let s = Session.new("tok", 7)
+    up(mut s, 0)
+    let out: Vec<str> = []
+    assert s.receive("{\"op\":7,\"d\":null}", at(100_000), mut out) is .Over(_)
+    assert s.pause(at(100_000)) == 0
+    assert s.can_resume()
+}
+
+test "failed connections wait longer each time, up to a minute" {
+    let s = Session.new("tok", 7)
+    let waits: Vec<u64> = []
+    for _i in 0..8 { s.lost(); waits.push(s.pause(at(0))) }
+    assert waits == [1000, 2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000]
+}
+
+test "sessions that end soon after they come up wait longer each time" {
+    let s = Session.new("tok", 7)
+    let waits: Vec<u64> = []
+    let t: u64 = 0
+    for _i in 0..5 {
+        up(mut s, t)
+        waits.push(s.pause(at(t + 100)))
+        t += 30_000
+    }
+    assert waits == [1000, 2000, 4000, 8000, 16_000]
+}
+
+test "many connections that fail in a row give up the old session" {
+    let s = Session.new("tok", 7)
+    up(mut s, 0)
+    for _i in 0..4 { let _ = s.pause(at(70_000)) }
+    assert s.can_resume()
+    let _ = s.pause(at(70_000))
+    assert !s.can_resume()
+}
+
+test "a session not heard from for minutes isn't resumed" {
+    let s = Session.new("tok", 7)
+    up(mut s, 0)
+    let _ = s.pause(at(1000))
+    let out = greeted(mut s, 181_000)
+    assert out[0].starts_with("{\"op\":2,")
+}
+
+test "close codes: a bad token and a refused client stop, 4003 waits longer each time" {
+    let s = Session.new("tok", 7)
+    assert s.closed(4004, at(0)) == .AuthFailed
+    assert s.closed(4013, at(0)) is .Fatal(_)
+    up(mut s, 0)
+    assert s.closed(4003, at(10)) is .Reconnect(_)
+    assert !s.can_resume() && s.pause(at(10)) == 5000
+    up(mut s, 6000)
+    let _ = s.closed(4003, at(6010))
+    assert s.pause(at(6010)) == 10_000
+    up(mut s, 20_000)
+    let _ = s.closed(4009, at(20_010))
+    assert !s.can_resume()
+}
+
+test "after ten new sessions in an hour the next one waits five minutes" {
+    let s = Session.new("tok", 7)
+    for i in 0..10 {
+        let _ = greeted(mut s, i * 1000)
+        let _ = s.closed(4009, at(i * 1000))
+    }
+    assert s.pause(at(9000)) == 300_000
+}
+
+test "the token only goes to Discord's gateways" {
+    assert is_discord_gateway("wss://gateway.discord.gg")
+    assert is_discord_gateway("wss://gateway-us-east1-b.discord.gg/?v=9")
+    assert !is_discord_gateway("ws://gateway.discord.gg")
+    assert !is_discord_gateway("wss://discord.gg.evil.example")
+    assert !is_discord_gateway("wss://evil.example/discord.gg")
+    assert !is_discord_gateway("wss://evil.example#.discord.gg")
+    assert !is_discord_gateway("wss://evil.example\\.discord.gg")
+    assert !is_discord_gateway("wss://a@evil.example:1/.discord.gg")
+    assert !is_discord_gateway("wss://notdiscord.gg")
+    let s = Session.new("tok", 7)
+    let out: Vec<str> = []
+    s.opened(at(0))
+    let _ = s.receive("{\"op\":0,\"t\":\"READY\",\"s\":1,\"d\":{\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://evil.example\"}}", at(0), mut out)
+    assert s.url() == "wss://gateway.discord.gg/?encoding=json&v=9"
+}
+
+test "text that is no payload changes nothing" {
+    let s = Session.new("tok", 7)
+    let out: Vec<str> = []
+    for bad in ["", "nada", "[]", "{}", "{\"op\":\"x\"}", "{\"op\":0", "{\"op\":42}"] {
+        assert s.receive(bad, at(0), mut out) == .Nothing
+    }
+    assert out.is_empty()
+}

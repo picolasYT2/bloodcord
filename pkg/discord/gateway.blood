@@ -1,0 +1,305 @@
+/// A gateway session without its socket, from RustCord's `gateway.rs`: heartbeats, RESUME, and
+/// how long to wait before connecting again. The caller owns the connection, passes in each
+/// text and the time, and sends whatever is put in `out`.
+///
+/// Unlike RustCord, IDENTIFY names this client as what it is: it doesn't copy the web client's
+/// properties, capabilities or handshake.
+namespace discord
+
+/// Discord's own gateway.
+pub const GATEWAY_URL: str = "wss://gateway.discord.gg"
+
+/// A session up for this long ends a run of short ones.
+priv const HEALTHY_MS: u64 = 60_000
+/// Connections in a row that may fail before the next one starts a new session.
+priv const MAX_FAILS: u64 = 4
+/// New sessions within an hour before the next ones wait [[SLOW_SESSION_MS]] each.
+priv const SESSIONS_AN_HOUR: u64 = 10
+priv const SLOW_SESSION_MS: u64 = 300_000
+priv const HOUR_MS: u64 = 3_600_000
+/// A session last heard from longer ago isn't resumed: Discord has ended it by then.
+priv const RESUMABLE_MS: u64 = 180_000
+/// How long a new connection may take to say HELLO.
+priv const HELLO_WAIT_MS: u64 = 20_000
+/// How long it may take to bring READY or RESUMED.
+priv const READY_WAIT_MS: u64 = 120_000
+
+/// The time, in milliseconds: `mono` for intervals, `wall` for what a sleeping PC must count.
+@derive(Copy, Eq, Show)
+pub struct Now {
+    pub mono: u64 = 0
+    pub wall: u64 = 0
+}
+
+/// Why a connection is over.
+@derive(Eq, Show)
+pub enum End {
+    /// Connect again after [[Session.pause]].
+    Reconnect(str),
+    /// The token isn't valid (4004): connecting again can't help.
+    AuthFailed,
+    /// Discord won't take this client (4010 to 4014).
+    Fatal(str),
+}
+
+/// What a text from the gateway brought.
+@derive(Eq, Show)
+pub enum Got {
+    Nothing,
+    /// An event: its name and the JSON of its data. READY and RESUMED mean the session is up.
+    Event { name: str, data: str },
+    Over(End),
+}
+
+/// What is kept from one connection to the next, and the state of the current one.
+pub struct Session {
+    priv token: str
+    priv session_id: str = ""
+    priv resume_url: str = ""
+    priv seq: Option<u64> = .None
+    /// Milliseconds until the next connection.
+    priv backoff: u64 = 1000
+    /// Connections that ended without READY or RESUMED since the last one that had it.
+    priv fails: u64 = 0
+    /// Sessions in a row that ended soon after coming up.
+    priv brief: u64 = 0
+    /// Sessions in a row closed as not authenticated (4003).
+    priv unauthenticated: u64 = 0
+    priv heard: u64 = 0
+    /// When the last sessions were started, on the wall clock.
+    priv started: Vec<u64> = []
+
+    // This connection:
+    priv interval: u64 = 0
+    priv next_beat: u64 = 0
+    priv acked: bool = true
+    priv up_by: u64 = 0
+    priv up_since: Option<u64> = .None
+    priv resuming: bool = false
+    /// Picks the moment of the first heartbeat.
+    priv rng: std.rand.Rng
+}
+
+/// A session for `token`; `seed` spreads the first heartbeats.
+pub fn Session.new(move token: str, seed: u64) -> Session {
+    Session { token, rng: std.rand.seeded(seed) }
+}
+
+/// Whether the token may be sent to `url`: only to Discord's own gateways, over TLS.
+pub fn is_discord_gateway(url: str) -> bool {
+    if !url.starts_with("wss://") { return false }
+    let end: u64 = 6
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' { end += 1 }
+    let host = std.text.ascii_lower_str(url[6..end].clone())
+    // (Only the usual port, and no user name before the host.)
+    for b in std.bytes.of_str(host) {
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.') { return false }
+    }
+    host == "discord.gg" || host.ends_with(".discord.gg")
+}
+
+/// The address to connect to next.
+pub fn Session.url(s: Session) -> str {
+    let base = if s.session_id.is_empty() || s.resume_url.is_empty() { GATEWAY_URL } else { s.resume_url }
+    let bare = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+    "$bare/?encoding=json&v=9"
+}
+
+/// Whether READY or RESUMED came on this connection.
+pub fn Session.is_up(s: Session) -> bool { s.up_since.is_some() }
+
+/// Whether the next connection resumes the session.
+pub fn Session.can_resume(s: Session) -> bool { !s.session_id.is_empty() && s.seq.is_some() }
+
+priv fn Session.forget(mut s: Session) {
+    s.session_id = ""
+    s.resume_url = ""
+    s.seq = .None
+}
+
+/// A connection is open: HELLO is awaited.
+pub fn Session.opened(mut s: Session, now: Now) {
+    if s.can_resume() && now.wall > s.heard + RESUMABLE_MS { s.forget() }
+    s.heard = now.wall
+    s.interval = 0
+    s.next_beat = now.mono + HELLO_WAIT_MS
+    s.acked = true
+    s.up_by = now.mono + READY_WAIT_MS
+    s.up_since = .None
+    s.resuming = false
+}
+
+priv fn Session.heartbeat(s: Session) -> str {
+    match s.seq {
+        .Some(n) => "{\"op\":1,\"d\":$n}"
+        .None => "{\"op\":1,\"d\":null}"
+    }
+}
+
+/// IDENTIFY or RESUME, whichever the session allows.
+priv fn Session.introduce(mut s: Session, now: Now) -> str {
+    let token = std.json.encode<str>(s.token)
+    if s.can_resume() {
+        s.resuming = true
+        let id = std.json.encode<str>(s.session_id)
+        let seq = s.seq ?? 0
+        return "{\"op\":6,\"d\":{\"token\":$token,\"session_id\":$id,\"seq\":$seq}}"
+    }
+    if s.started.len() >= SESSIONS_AN_HOUR { let _ = s.started.remove(0) ?? 0 }
+    s.started.push(now.wall)
+    let os = match std.os.target() { .Windows => "Windows", .MacOs => "Mac OS X", _ => "Linux" }
+    "{\"op\":2,\"d\":{\"token\":$token,\"properties\":{\"os\":\"$os\",\"browser\":\"BloodCord\",\"device\":\"BloodCord\"},\"compress\":false}}"
+}
+
+/// A text came. Puts what must be answered in `out`.
+pub fn Session.receive(mut s: Session, text: str, now: Now, mut out: Vec<str>) -> Got {
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return .Nothing }
+    let root = doc.root()
+    if root.get("s") is .Some(n) && n.as_u64() is .Some(seq) { s.seq = .Some(seq) }
+    // (No `op` is no payload: 0 would make it an event.)
+    let op = if root.get("op") is .Some(n) { n.as_u64() ?? 99 } else { 99 }
+    match op {
+        0 => {
+            let name = text_at(root, "t")
+            let data = if root.get("d") is .Some(d) {
+                std.text.from_utf8_lossy(d.raw_bytes())
+            } else {
+                "null"
+            }
+            if name == "READY" && root.get("d") is .Some(d) {
+                s.session_id = text_at(d, "session_id")
+                let url = text_at(d, "resume_gateway_url")
+                s.resume_url = if is_discord_gateway(url) { url } else { "" }
+            }
+            if name == "READY" || name == "RESUMED" {
+                s.backoff = 1000
+                s.fails = 0
+                s.resuming = false
+                s.heard = now.wall
+                s.up_since = .Some(now.mono)
+            }
+            .Event { name, data }
+        }
+        1 => { out.push(s.heartbeat()); .Nothing }
+        7 => {
+            // At once, if this one was up. Everyone being sent away at the door is another matter.
+            if s.is_up() { s.backoff = 0 }
+            .Over(.Reconnect("Discord pidió reconectar"))
+        }
+        9 => s.invalid_session(root, now, mut out)
+        10 => {
+            if s.interval == 0 {
+                let every = if root.get("d") is .Some(d) { number_at(d, "heartbeat_interval") } else { 0 }
+                s.interval = std.num.clamp(if every == 0 { 41_250 } else { every }, 1000, 600_000)
+                // The first heartbeat goes at a random point of the first interval.
+                s.next_beat = now.mono + s.rng.below(s.interval)
+                out.push(s.introduce(now))
+            }
+            .Nothing
+        }
+        11 => { s.acked = true; s.heard = now.wall; .Nothing }
+        _ => .Nothing
+    }
+}
+
+priv fn Session.invalid_session(mut s: Session, root: std.json.DocNode, now: Now, mut out: Vec<str>) -> Got {
+    let again = flag_at(root, "d")
+    let was_resuming = s.resuming
+    s.resuming = false
+    if !again { s.forget() }
+    // The old session is over: a new one can start on the same connection.
+    if was_resuming && !again && s.slowed(now) == 0 {
+        s.up_by = now.mono + READY_WAIT_MS
+        out.push(s.introduce(now))
+        return .Nothing
+    }
+    // Discord asks for a pause of 1 to 5 s before trying again.
+    s.backoff = std.num.max(s.backoff, 1500 + s.rng.below(3000))
+    .Over(.Reconnect("sesión no válida"))
+}
+
+/// Time passed. Puts a heartbeat in `out` when one is due.
+pub fn Session.tick(mut s: Session, now: Now, mut out: Vec<str>) -> Option<End> {
+    if !s.is_up() && now.mono >= s.up_by { return .Some(.Reconnect("Discord no abrió la sesión")) }
+    if now.mono < s.next_beat { return .None }
+    if s.interval == 0 {
+        // The address READY gave may be what can't be reached.
+        s.resume_url = ""
+        return .Some(.Reconnect("Discord no respondió"))
+    }
+    if !s.acked { return .Some(.Reconnect("se perdió la conexión")) }
+    s.acked = false
+    s.next_beat = now.mono + s.interval
+    out.push(s.heartbeat())
+    .None
+}
+
+/// When [[Session.tick]] has something to do next, on the `mono` clock.
+pub fn Session.next_due(s: Session) -> u64 {
+    if s.is_up() { s.next_beat } else { std.num.min(s.next_beat, s.up_by) }
+}
+
+/// Discord closed the connection with `code`.
+pub fn Session.closed(mut s: Session, code: u64, now: Now) -> End {
+    match code {
+        4003 => {
+            // Discord ended the session, as a rule along with its login. Identifying again at
+            // once with a login that may be dead is what a token checker does.
+            s.forget()
+            if s.was_healthy(now) { s.unauthenticated = 0 }
+            s.up_since = .None
+            s.backoff = std.num.min(5000 << std.num.min(s.unauthenticated, 4), 60_000)
+            s.unauthenticated += 1
+            .Reconnect("sesión no autenticada (4003)")
+        }
+        4004 => .AuthFailed
+        4007 | 4009 => { s.forget(); .Reconnect("la sesión caducó ($code)") }
+        4010 | 4011 | 4012 | 4013 | 4014 => .Fatal("Discord cerró la conexión con el código $code")
+        _ => .Reconnect("conexión cerrada ($code)")
+    }
+}
+
+/// The connection couldn't be made, or broke off without a word.
+pub fn Session.lost(mut s: Session) {
+    s.resume_url = ""
+}
+
+priv fn Session.was_healthy(s: Session, now: Now) -> bool {
+    if s.up_since is .Some(t) { now.mono >= t + HEALTHY_MS } else { false }
+}
+
+/// The connection is over and another will follow: how many milliseconds to wait before it.
+pub fn Session.pause(mut s: Session, now: Now) -> u64 {
+    if s.up_since.is_some() {
+        if s.was_healthy(now) {
+            s.unauthenticated = 0
+            s.brief = 0
+        } else {
+            s.brief += 1
+        }
+    }
+    s.up_since = .None
+    s.fails += 1
+    if s.fails > MAX_FAILS && s.can_resume() { s.forget() }
+    // The first session that ends soon after it came up is followed at once; when that keeps
+    // happening, each waits longer.
+    let brief = if s.brief < 2 { 0 } else { std.num.min(1000 << std.num.min(s.brief - 1, 6), 60_000) }
+    let slow = if s.can_resume() { 0 } else { s.slowed(now) }
+    let wait = std.num.max(std.num.max(s.backoff, brief), slow)
+    s.backoff = std.num.clamp(s.backoff * 2, 1000, 60_000)
+    wait
+}
+
+/// How long until a new session may start: after many within an hour, five minutes lie between
+/// one and the next. Whatever goes wrong, this client isn't what signs in over and over.
+priv fn Session.slowed(s: Session, now: Now) -> u64 {
+    if s.started.len() < SESSIONS_AN_HOUR { return 0 }
+    if now.wall >= s.started[0] + HOUR_MS { return 0 }
+    let next = s.started[s.started.len() - 1] + SLOW_SESSION_MS
+    if next > now.wall { next - now.wall } else { 0 }
+}
+
+/// Asks for everything that happens in `guild`: large servers send only a part unasked.
+pub fn subscribe_text(guild: u64) -> str {
+    "{\"op\":37,\"d\":{\"subscriptions\":{\"$guild\":{\"typing\":true,\"activities\":false,\"threads\":true}}}}"
+}

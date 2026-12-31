@@ -115,11 +115,11 @@ pub fn Limits.update(mut l: Limits, route: str, remaining: Option<str>, reset_af
 }
 
 priv fn parsed_count(s: str) -> Option<u64> {
-    try { .Some(std.num.parse_u64(s.trim())?) } catch { _ => .None }
+    try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
 priv fn parsed_seconds(s: str) -> Option<f64> {
-    try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+    try { .Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed { .. } => .None }
 }
 
 priv fn Limits.forget_old(mut l: Limits, now: u64) {
