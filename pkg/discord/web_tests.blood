@@ -33,8 +33,8 @@ test "the login window brings the login its page uses" {
         let got = scope {
             let server = fork { serve_pages(listener, page) }
             let got = try weblogin.Window.login("http://127.0.0.1:$port", "/login")
-            end_pages(port)?
-            server.join_ok()
+            let ended = try end_pages(port)
+            if ended.is_ok() { server.join_ok() } else { server.cancel() }
             got
         }
         assert got == .Ok(.Some("clave.de.prueba.0123456789"))
