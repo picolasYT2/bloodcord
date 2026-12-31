@@ -1,0 +1,137 @@
+/// The QR login over real sockets, against a fake Discord on this computer. The key is a stand-in
+/// ("sealed" bytes are only turned over): the real one is tested in keys_tests.blood.
+namespace discord
+
+layer FakeKeys: keys.Maker {
+    fn create() -> keys.Key { keys.Key { secret: [7], modulus: Vec.filled(256, 9) } }
+    fn open(k: keys.Key, sealed: [u8]) -> Vec<u8> {
+        let _ = k
+        [b ^ 0xFF for b in sealed]
+    }
+}
+
+priv fn fake_seal(text: str) -> str { std.enc.base64_str([b ^ 0xFF for b in std.bytes.of_str(text)], .Standard) }
+
+priv fn fake_print() -> str {
+    let k = keys.Key { secret: [], modulus: Vec.filled(256, 9) }
+    std.enc.base64_str(std.crypto.sha256(k.public_der()), .UrlNoPad)
+}
+
+priv fn heard(m: std.sync.Channel<Update>) -> str {
+    match m.recv_timeout(8_000_000_000) {
+        .Ok(.Qr(.Code(c))) => "code $c"
+        .Ok(.Qr(.Scanned(who))) => "scanned $who"
+        .Ok(.Qr(.Token(t))) => "token $t"
+        .Ok(.Qr(.Failed(why))) => why.clone()
+        _ => "nothing"
+    }
+}
+
+/// The phone's side of the login: proves the key, scans, and approves.
+priv fn fake_remote(listener: std.os.Fd, end: str, dl: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    try { fake_remote_talk(listener, end, dl)? } catch {
+        std.sys.IoError { .. } => ["io"]
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } | tls.Error.Disabled => ["tls"]
+        std.io.TooLong { .. } | std.Malformed { .. } => ["head"]
+    }
+}
+
+priv fn fake_remote_talk(listener: std.os.Fd, end: str, dl: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let fd = std.sys.Net.accept(listener)?
+    let sock = http.Socket.from_fd(move fd)?
+    defer sock.close_before(0)
+    let head = fake_head(mut sock, dl)?
+    let said: Vec<str> = [head[0].clone(), fake_header(head, "origin:")]
+    let accept = http.websocket_accept_key(fake_header(head, "sec-websocket-key:"))
+    sock.write_all("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n", dl)?
+    let rx = std.bytes.Bytes.new()
+    fake_push(mut sock, http.WS_OPCODE_TEXT, "{\"op\":\"hello\",\"timeout_ms\":120000,\"heartbeat_interval\":41250}", dl)?
+    said.push(fake_text(mut sock, mut rx, dl)?)
+    fake_push(mut sock, http.WS_OPCODE_TEXT, "{\"op\":\"nonce_proof\",\"encrypted_nonce\":\"${fake_seal("un nonce?>")}\"}", dl)?
+    said.push(fake_text(mut sock, mut rx, dl)?)
+    fake_push(mut sock, http.WS_OPCODE_TEXT, "{\"op\":\"pending_remote_init\",\"fingerprint\":\"${fake_print()}\"}", dl)?
+    fake_push(mut sock, http.WS_OPCODE_TEXT, "{\"op\":\"pending_ticket\",\"encrypted_user_payload\":\"${fake_seal("1:0:0:yo")}\"}", dl)?
+    fake_push(mut sock, http.WS_OPCODE_TEXT, end, dl)?
+    while fake_text(mut sock, mut rx, dl)? != "" {}
+    said
+}
+
+test "a scanned and approved code brings the token, and a cancelled one says so" {
+    provide {
+        std.sys.Host, tls.Unaudited, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, FakeKeys,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let gateway = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move gateway)
+        let rest = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move rest)
+        let place = Place.Local { gateway: std.sys.Net.local_port(gateway)?, rest: std.sys.Net.local_port(rest)? }
+        let dl = http.read_deadline(std.sys.Clock.now(), 10_000)
+        let orders = std.sync.Channel.unbounded<QrOrder>()
+        defer std.sync.Channel.release(move orders)
+        let updates = std.sync.Channel.unbounded<Update>()
+        defer std.sync.Channel.release(move updates)
+        let answers: Vec<str> = [
+            answer("200 OK", "", "{\"encrypted_token\":\"${fake_seal("la.clave")}\"}"),
+            answer("400 Bad Request", "", "{\"captcha_key\":[\"captcha-required\"],\"captcha_sitekey\":\"x\"}"),
+        ]
+        let seen: Vec<str> = []
+        let (said, asked) = scope {
+            let phone = fork {
+                let first = fake_remote(gateway, "{\"op\":\"pending_login\",\"ticket\":\"el-ticket\"}", dl)
+                let _ = fake_remote(gateway, "{\"op\":\"pending_login\",\"ticket\":\"otro\"}", dl)
+                let _ = fake_remote(gateway, "{\"op\":\"cancel\"}", dl)
+                first
+            }
+            let server = fork { fake_rest(rest, answers, dl) }
+            let worker = fork { qr_worker(place, orders, updates) }
+            for _round in 0..3 {
+                let _ = orders.send(.Start)
+                for _i in 0..3 { seen.push(heard(updates)) }
+            }
+            let a = phone.join_ok()
+            let b = server.join_ok()
+            std.sync.Channel.close(orders)
+            worker.join_ok()
+            (a, b)
+        }
+        let code = "code https://discord.com/ra/${fake_print()}"
+        assert seen[0] == code && seen[1] == "scanned yo" && seen[2] == "token la.clave"
+        assert seen[3] == code && seen[5].contains("captcha")
+        assert seen[6] == code && seen[8] == "Se canceló desde el móvil."
+        assert said[0] == "GET /?v=2 HTTP/1.1" && said[1] == "https://discord.com"
+        assert said[2].starts_with("{\"op\":\"init\",\"encoded_public_key\":\"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA")
+        assert said[3] == "{\"op\":\"nonce_proof\",\"nonce\":\"dW4gbm9uY2U_Pg\"}"
+        // No token goes with it: there is none yet.
+        assert asked[0] == "POST /users/@me/remote-auth/login HTTP/1.1||{\"ticket\":\"el-ticket\"}"
+    }
+}
+
+test "a fingerprint that isn't this key's is refused" {
+    provide { FakeKeys } {
+        let r = Remote.new(keys.Maker.create()?, 0)
+        let out: Vec<str> = []
+        assert r.receive("{\"op\":\"pending_remote_init\",\"fingerprint\":\"otra\"}", 0, mut out) is .Step(.Failed(_))
+        assert r.receive("nada", 0, mut out) is .Step(.Failed(_))
+        assert r.receive("{\"op\":\"nonce_proof\",\"encrypted_nonce\":\"%%\"}", 0, mut out) is .Step(.Failed(_))
+        assert out.is_empty()
+    }
+}
+
+test "the QR connection beats, and an unanswered beat ends it" {
+    provide { FakeKeys } {
+        let r = Remote.new(keys.Maker.create()?, 0)
+        let out: Vec<str> = []
+        let _ = r.receive("{\"op\":\"hello\",\"heartbeat_interval\":40000}", 0, mut out)
+        out.clear()
+        assert r.tick(39_999, mut out) && out.is_empty()
+        assert r.tick(40_000, mut out) && out == ["{\"op\":\"heartbeat\"}"]
+        let _ = r.receive("{\"op\":\"heartbeat_ack\"}", 40_100, mut out)
+        assert r.tick(80_000, mut out)
+        assert !r.tick(120_000, mut out)
+    }
+}

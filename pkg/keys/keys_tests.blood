@@ -1,0 +1,6 @@
+namespace keys
+
+@target(os: "linux")
+test "a system without it says so" {
+    provide { Sys, Maker.System } { assert (try Maker.create()) is .Err(.Unsupported) }
+}

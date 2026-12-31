@@ -1,0 +1,49 @@
+/// Windows' cryptography against sealing written apart from it. (Here for `tls`'s arithmetic.)
+namespace discord
+
+/// MGF1 with SHA-256: `len` bytes from `seed`.
+priv fn spread(seed: [u8], len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u32 = 0
+    while out.len() < len {
+        let block = seed.to_vec()
+        block.push_u32_be(n)
+        out.push_bytes(std.crypto.sha256(block))
+        n += 1
+    }
+    out.truncate(len)
+    out
+}
+
+/// Seals `text` for `k` with OAEP and SHA-256, written apart from what opens it (RFC 8017, 7.1.1).
+priv fn seal(k: keys.Key, text: [u8]) -> Vec<u8> {
+    let seed = std.crypto.sha256(b"una semilla cualquiera")
+    let block: Vec<u8> = std.crypto.sha256(b"").to_vec()
+    while block.len() + text.len() + 1 < 223 { block.push(0) }
+    block.push(1)
+    block.push_bytes(text)
+    let mask = spread(seed, 223)
+    for i in 0..223u64 { block[i] = block[i] ^ mask[i] }
+    let seed_mask = spread(block, 32)
+    let whole: Vec<u8> = [0]
+    for i in 0..32u64 { whole.push(seed[i] ^ seed_mask[i]) }
+    whole.push_bytes(block)
+    let out = std.bytes.Bytes.new()
+    tls.rsa_modpow(whole, [1, 0, 1], k.modulus, mut out)
+    out.into_vec()
+}
+
+@target(os: "windows")
+test "Windows opens what was sealed for its key, and nothing altered" {
+    provide { keys.Sys, keys.Maker.System } {
+        let k = keys.Maker.create()?
+        assert k.public_der().len() == 294
+        let sealed = seal(k, b"hola")
+        assert keys.Maker.open(k, sealed)? == b"hola"
+        sealed[100] = sealed[100] ^ 1
+        assert (try keys.Maker.open(k, sealed)) is .Err(_)
+        let other = keys.Maker.create()?
+        assert other.modulus != k.modulus
+        assert (try keys.Maker.open(other, seal(k, b"hola"))) is .Err(_)
+    }
+}

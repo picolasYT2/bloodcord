@@ -34,6 +34,8 @@ pub enum Update {
     /// A message you sent arrived.
     Sent { nonce: str, message: Message },
     SendFailed { channel: u64, nonce: str, why: str },
+    /// A QR login moved on.
+    Qr(QrStep),
     /// The token is over, as REST said.
     LoggedOut,
 }

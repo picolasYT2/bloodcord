@@ -1,0 +1,13 @@
+/// `keys`: the RSA key a QR login needs, made and used by Windows' own cryptography (CNG).
+/// Other systems have none here yet.
+Package {
+    name: "keys"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bloodcord_keys_*"]
+        common: Link { include_dirs: ["."] }
+        windows: Link { c_sources: ["keys_win.c"], c_flags: ["-std=c17", "-Wall", "-Wextra"], libs: ["bcrypt"] }
+        linux: Link { c_sources: ["keys_none.c"], c_flags: ["-std=c17", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["keys_none.c"], c_flags: ["-std=c17", "-Wall", "-Wextra"] }
+    }
+}

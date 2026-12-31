@@ -265,5 +265,29 @@ test "the token is nowhere in the login's drawing" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a, mut v) })
     let shown = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
-    assert shown.contains("Iniciar") && !shown.contains("secreto")
+    assert shown.contains("Entrar") && !shown.contains("secreto")
+}
+
+test "a QR login goes from code to scanned to logged in" {
+    let a = App.new(0, 1000)
+    a.on(.QrStart)
+    assert a.qr is .Loading && a.fx == [Fx.Qr(.Start)]
+    a.fx.clear()
+    a.apply(.Qr(.Code("https://discord.com/ra/x")))
+    assert a.qr is .Code(_)
+    a.apply(.Qr(.Scanned("yo")))
+    assert a.qr == QrView.Scanned("yo")
+    a.apply(.Qr(.Token("la.clave")))
+    assert a.screen is .Main && a.qr is .Off
+    assert a.fx == [Fx.LogIn { token: "la.clave", remember: .Some(true) }]
+}
+
+test "a token that comes after going back logs nobody in" {
+    let a = App.new(0, 1000)
+    a.on(.QrStart)
+    a.on(.QrStop)
+    assert a.fx == [Fx.Qr(.Start), Fx.Qr(.Stop)]
+    a.fx.clear()
+    a.apply(.Qr(.Token("la.clave")))
+    assert a.screen is .Login && a.fx.is_empty()
 }

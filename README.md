@@ -19,7 +19,7 @@ Discord real**.
 | Modelos, REST con límites de peticiones, gateway con heartbeat, resume y reconexión | Hecho |
 | Servidores, canales, mensajes, historial, enviar mensajes y mensajes directos | Hecho |
 | Modo demo, sin cuenta | Hecho |
-| Entrar con token y guardarlo en el Credential Manager de Windows | Hecho |
+| Entrar con código QR (solo Windows) o con token, y guardar la sesión en el Credential Manager de Windows | Hecho |
 
 Todavía no hay: imágenes ni avatares, reacciones, editar, borrar o responder mensajes, hilos, foros, marcar como
 leído en Discord, notificaciones, varias líneas al escribir, voz, vídeo, plugins ni temas.
@@ -28,6 +28,9 @@ leído en Discord, notificaciones, varias líneas al escribir, voz, vídeo, plug
 
 - El token solo se envía a `https://discord.com/api/v9` y a `wss://*.discord.gg`, siempre por TLS 1.3 y con el
   certificado comprobado contra los de Windows. No se siguen redirecciones.
+- Con el código QR, la clave RSA la crea Windows (CNG) para ese inicio de sesión y se borra al acabar. BloodCord nunca
+  pide la contraseña. La pasarela de Discord exige la cabecera `Origin: https://discord.com`, y BloodCord la envía ahí;
+  en `User-Agent` sigue diciendo que es BloodCord.
 - El token no se muestra al escribirlo, no se escribe en ningún archivo ni registro, y en Windows lo cifra el
   Credential Manager (`BloodCord/token`), solo en ese PC. "Cerrar sesión" lo borra de ahí, pero no lo anula en Discord.
 - BloodCord se identifica ante Discord como BloodCord. A diferencia de RustCord, no imita a un navegador, así que
@@ -39,6 +42,8 @@ leído en Discord, notificaciones, varias líneas al escribir, voz, vídeo, plug
 |---|---|
 | `app` | La ventana. `state.blood` es la lógica, `view.blood` el dibujo, `demo.blood` la cuenta inventada |
 | `pkg/discord` | El protocolo. `gateway.blood` y `ratelimit.blood` son lógica pura; `live.blood` y `rest.blood` usan la red |
+| `pkg/qr` | Dibuja códigos QR |
+| `pkg/keys` | Las claves RSA del inicio de sesión con QR |
 | `pkg/vault` | El Credential Manager de Windows |
 
 ## Compilar en Windows 11 x64

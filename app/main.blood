@@ -1,4 +1,4 @@
-/// BloodCord's entry point: the window on this thread, and Discord on two others.
+/// BloodCord's entry point: the window on this thread, and Discord on three others.
 namespace app
 
 /// How often the window looks for what the network brought.
@@ -14,6 +14,7 @@ priv fn stamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys
 priv struct Wires {
     gateway: std.sync.Channel<discord.GatewayOrder>
     rest: std.sync.Channel<discord.RestOrder>
+    qr: std.sync.Channel<discord.QrOrder>
     updates: std.sync.Channel<discord.Update>
 }
 
@@ -54,6 +55,7 @@ priv fn perform(mut a: App, w: Wires) -> bool needs { std.sys.Clock, vault.Store
                 let _ = w.rest.send(.Do(job))
             }
             .Watch(g) => if !a.demo { let _ = w.gateway.send(.Watch(g)) }
+            .Qr(order) => { let _ = w.qr.send(order) }
             .LogIn { token, remember } => {
                 if remember is .Some(keep) { if keep { keep_token(mut a, token) } else { forget_token(mut a) } }
                 let _ = w.rest.send(.Login(token.clone()))
@@ -125,7 +127,7 @@ pub fn settle_in(mut a: App, scene: ui.Scene<Msg>) -> bool {
 pub fn main() -> u8 {
     provide {
         std.sys.Host, ui.WindowHost, tls.Unaudited, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks,
-        vault.Sys, vault.Store.System,
+        vault.Sys, vault.Store.System, keys.Sys, keys.Maker.System,
         http.ClientFetch(http.ClientFetchConfig.default()),
     } {
         let wall = std.sys.Clock.wall()
@@ -135,22 +137,27 @@ pub fn main() -> u8 {
         let w = Wires {
             gateway: std.sync.Channel.unbounded<discord.GatewayOrder>()
             rest: std.sync.Channel.unbounded<discord.RestOrder>()
+            qr: std.sync.Channel.unbounded<discord.QrOrder>()
             updates: std.sync.Channel.unbounded<discord.Update>()
         }
         let code = scope {
             let gateway = fork { discord.gateway_worker(.Discord, w.gateway, w.updates) }
             let rest = fork { discord.rest_worker(.Discord, w.rest, w.updates) }
+            let scan = fork { discord.qr_worker(.Discord, w.qr, w.updates) }
             let code = run_window(mut a, w)
             std.sync.Channel.close(w.gateway)
             std.sync.Channel.close(w.rest)
+            std.sync.Channel.close(w.qr)
             // (Not waiting for a connection or an answer that is under way.)
             gateway.cancel()
             rest.cancel()
+            scan.cancel()
             code
         }
-        let Wires { gateway, rest, updates } = move w
+        let Wires { gateway, rest, qr, updates } = move w
         std.sync.Channel.release(move gateway)
         std.sync.Channel.release(move rest)
+        std.sync.Channel.release(move qr)
         std.sync.Channel.release(move updates)
         code
     }

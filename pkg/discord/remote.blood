@@ -1,0 +1,212 @@
+/// Logging in by scanning a QR code with Discord's phone app ("remote authentication"), as
+/// documented by the community at docs.discord.food. The phone approves; the password is never
+/// asked for, and Discord sends the token sealed for a key made here for this one login.
+namespace discord
+
+priv const REMOTE_URL: str = "wss://remote-auth-gateway.discord.gg/?v=2"
+/// The gateway takes connections only with one of Discord's own origins, so that no web page can
+/// use it. This client still names itself in `User-Agent`.
+priv const REMOTE_ORIGIN: str = "https://discord.com"
+
+/// How a QR login is going.
+@derive(Eq, Show)
+pub enum QrStep {
+    /// Show this text as a QR code.
+    Code(str),
+    /// It was scanned by this person, who has yet to approve.
+    Scanned(str),
+    /// Approved: the token.
+    Token(str),
+    /// It ended without a login, and why.
+    Failed(str),
+}
+
+/// What the QR worker is told.
+@derive(Copy, Eq)
+pub enum QrOrder { Start, Stop }
+
+/// One QR login without its socket.
+struct Remote {
+    key: keys.Key
+    /// The key's fingerprint: what the QR code carries.
+    print: str
+    interval: u64 = 0
+    next_beat: u64
+    acked: bool = true
+}
+
+/// What a text brought.
+@derive(Eq)
+enum RemoteGot { Nothing, Step(QrStep), Ticket(str) }
+
+fn Remote.new(move key: keys.Key, now: u64) -> Remote {
+    let print = std.enc.base64_str(std.crypto.sha256(key.public_der()), .UrlNoPad)
+    Remote { key, print, next_beat: now + HELLO_WAIT_MS }
+}
+
+/// Opens base64 text sealed for the key; `.None` if it can't be.
+fn Remote.unseal(r: Remote, sealed: str) -> Option<Vec<u8>> needs { keys.Maker } {
+    let bytes = try { std.enc.base64_decode_vec(sealed, .Standard)? } catch { std.Malformed { .. } => return .None }
+    try { .Some(keys.Maker.open(r.key, bytes)?) } catch { keys.Error.Unsupported | keys.Error.Failed => .None }
+}
+
+priv const REMOTE_ODD: str = "Discord respondió algo que BloodCord no entiende."
+
+/// A text came. Puts what must be answered in `out`.
+fn Remote.receive(mut r: Remote, text: str, now: u64, mut out: Vec<str>) -> RemoteGot needs { keys.Maker } {
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return .Step(.Failed(REMOTE_ODD)) }
+    let root = doc.root()
+    match text_at(root, "op") {
+        "hello" => {
+            r.interval = std.num.clamp(number_at(root, "heartbeat_interval"), 1000, 600_000)
+            r.next_beat = now + r.interval
+            let der = std.enc.base64_str(r.key.public_der(), .Standard)
+            out.push("{\"op\":\"init\",\"encoded_public_key\":\"$der\"}")
+            .Nothing
+        }
+        "nonce_proof" => {
+            let .Some(nonce) = r.unseal(text_at(root, "encrypted_nonce")) else { return .Step(.Failed(REMOTE_ODD)) }
+            let proof = std.enc.base64_str(nonce, .UrlNoPad)
+            out.push("{\"op\":\"nonce_proof\",\"nonce\":\"$proof\"}")
+            .Nothing
+        }
+        "pending_remote_init" => {
+            // Another fingerprint would let someone else receive the login.
+            if text_at(root, "fingerprint") != r.print { return .Step(.Failed(REMOTE_ODD)) }
+            .Step(.Code("https://discord.com/ra/${r.print}"))
+        }
+        "pending_ticket" => {
+            // "id:discriminator:avatar:username"
+            let .Some(who) = r.unseal(text_at(root, "encrypted_user_payload")) else { return .Step(.Failed(REMOTE_ODD)) }
+            let parts = std.text.from_utf8_lossy(who).split(":")
+            .Step(.Scanned(if parts.len() >= 4 { parts[3].clone() } else { "" }))
+        }
+        "pending_login" => .Ticket(text_at(root, "ticket"))
+        "cancel" => .Step(.Failed("Se canceló desde el móvil."))
+        "heartbeat_ack" => { r.acked = true; .Nothing }
+        _ => .Nothing
+    }
+}
+
+/// Time passed. Puts a heartbeat in `out` when one is due; false when the connection is lost.
+fn Remote.tick(mut r: Remote, now: u64, mut out: Vec<str>) -> bool {
+    if now < r.next_beat { return true }
+    if r.interval == 0 || !r.acked { return false }
+    r.acked = false
+    r.next_beat = now + r.interval
+    out.push("{\"op\":\"heartbeat\"}")
+    true
+}
+
+/// Shows QR codes when told to, one login at a time, until its channel closes.
+pub fn qr_worker(place: Place, orders: std.sync.Channel<QrOrder>, updates: std.sync.Channel<Update>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, keys.Maker } {
+    let again = false
+    loop {
+        if !again {
+            match try orders.recv() {
+                .Ok(.Start) => {}
+                .Ok(.Stop) => continue
+                .Err(_) => return
+            }
+        }
+        again = false
+        let key = try { keys.Maker.create()? } catch {
+            keys.Error.Unsupported => { tell(updates, .Qr(.Failed("El código QR solo funciona en Windows por ahora."))); continue }
+            keys.Error.Failed => { tell(updates, .Qr(.Failed("Windows no pudo crear la clave para el código QR."))); continue }
+        }
+        let r = Remote.new(move key, clock_now().mono)
+        let end = remote_login(place, mut r, orders, updates)
+        r.key.wipe()
+        match move end {
+            .Step(s) => tell(updates, .Qr(s))
+            .Again => again = true
+            .Stopped => {}
+            .Closed => return
+        }
+    }
+}
+
+priv enum QrEnd { Step(QrStep), Again, Stopped, Closed }
+
+priv fn remote_login(place: Place, mut r: Remote, orders: std.sync.Channel<QrOrder>, updates: std.sync.Channel<Update>) -> QrEnd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, keys.Maker } {
+    let local = !(place is .Discord)
+    let url = match place {
+        .Discord => REMOTE_URL.clone()
+        .Local { gateway, .. } => "ws://127.0.0.1:$gateway/?v=2"
+    }
+    let config = http.WsDialConfig { allow_insecure: local, allow_private_ips: local, connect_timeout_ms: 20_000 }
+    let opened = try http.WsConn.connect(url, [("User-Agent", USER_AGENT), ("Origin", REMOTE_ORIGIN)], .None, config)
+    match move opened {
+        .Err(e) => .Step(.Failed("No se pudo conectar: ${socket_fault(e)}."))
+        .Ok(conn) => {
+            let end = try { remote_talk(mut conn, mut r, orders, updates)? } catch {
+                e => RemoteEnd.End(.Step(.Failed("Se perdió la conexión: ${socket_fault(e)}.")))
+            }
+            conn.close(http.WsClose.Status { code: 1000, reason: "" }, 1000)
+            match move end {
+                .End(e) => e
+                .Ticket(ticket) => .Step(redeem(place, r, ticket))
+            }
+        }
+    }
+}
+
+priv enum RemoteEnd { End(QrEnd), Ticket(str) }
+
+priv fn remote_talk(mut conn: http.WsConn, mut r: Remote, orders: std.sync.Channel<QrOrder>, updates: std.sync.Channel<Update>) -> RemoteEnd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, keys.Maker } fails { http.WsConnError } {
+    let out: Vec<str> = []
+    loop {
+        match orders.try_recv() {
+            .Ok(.Start) => return .End(.Again)
+            .Ok(.Stop) => return .End(.Stopped)
+            .Err(.Closed) => return .End(.Closed)
+            .Err(.Empty) => {}
+        }
+        let now = clock_now().mono
+        if !r.tick(now, mut out) { return .End(.Step(.Failed("Se perdió la conexión con Discord."))) }
+        flush(mut conn, mut out)?
+        let due = std.num.min(r.next_beat, now + LOOK_MS)
+        let got = try { conn.next_event(due * 1_000_000)? } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => continue
+            e => fail e
+        }
+        match move got {
+            .Some(.Message(.Text(text))) => {
+                match r.receive(text, clock_now().mono, mut out) {
+                    .Nothing => {}
+                    .Ticket(t) => return .Ticket(t)
+                    .Step(.Failed(why)) => return .End(.Step(.Failed(why)))
+                    .Step(s) => tell(updates, .Qr(s))
+                }
+                flush(mut conn, mut out)?
+            }
+            .Some(.Closed(.Clean(.Status { code, .. }))) => {
+                let why = if code == 4003 { "El código caducó." } else { "Discord cerró la conexión ($code)." }
+                return .End(.Step(.Failed(why)))
+            }
+            .Some(.Closed(_)) | .None => return .End(.Step(.Failed("Discord cerró la conexión.")))
+            .Some(_) => {}
+        }
+    }
+}
+
+/// Changes the ticket for the token.
+priv fn redeem(place: Place, r: Remote, ticket: str) -> QrStep needs { http.Client, std.sys.Clock, keys.Maker } {
+    let api = match place { .Discord => Api.discord(""), .Local { rest, .. } => Api.local(rest, "") }
+    let limits = Limits.new()
+    let body = "{\"ticket\":${std.json.encode<str>(ticket)}}"
+    let text = match try api.call(mut limits, .Post, "/users/@me/remote-auth/login", .Some(body)) {
+        .Ok(t) => t
+        .Err(.Captcha) => return .Failed("Discord pide un captcha para entrar así, y BloodCord no los resuelve. Puedes entrar con tu token.")
+        .Err(.LoggedOut) => return .Failed("Discord no aceptó el inicio de sesión.")
+        .Err(e) => return .Failed(e.explain())
+    }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return .Failed(REMOTE_ODD) }
+    let .Some(token) = r.unseal(text_at(doc.root(), "encrypted_token")) else { return .Failed(REMOTE_ODD) }
+    defer std.Vec.zeroize(mut token)
+    let said = std.text.from_utf8_lossy(token)
+    if said.is_empty() { .Failed(REMOTE_ODD) } else { .Token(said) }
+}

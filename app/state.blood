@@ -14,6 +14,9 @@ pub enum Msg {
     TokenCleared,
     RememberFlipped,
     LogIn,
+    /// Show a new QR code.
+    QrStart,
+    QrStop,
     TryDemo,
     LogOut,
     /// A server, or 0 for direct messages.
@@ -37,12 +40,25 @@ pub enum Msg {
 pub enum Fx {
     /// `remember`: keep the token for next time, or drop the one kept; `.None` leaves it be.
     LogIn { token: str, remember: Option<bool> },
+    Qr(discord.QrOrder),
     /// Close the session here; `forget` the stored token too.
     LogOut { forget: bool },
     Watch(u64),
     Do(discord.Job),
     FocusComposer,
     Quit,
+}
+
+/// The QR login, as shown.
+@derive(Eq)
+pub enum QrView {
+    /// Not asked for.
+    Off,
+    Loading,
+    Code(qr.Code),
+    /// Scanned by this person; the phone has yet to approve.
+    Scanned(str),
+    Failed(str),
 }
 
 /// The messages of a channel that are here.
@@ -116,6 +132,7 @@ pub struct App {
     pub secret: str = ""
     pub remember: bool = true
     pub login_error: str = ""
+    pub qr: QrView = .Off
     pub list: ui.VList
     /// Whether the newest message is kept in view.
     pub stick: bool = true
@@ -317,10 +334,17 @@ pub fn App.on(mut a: App, move msg: Msg) {
         .LogIn => {
             if a.secret.is_empty() { a.login_error = "Pega primero tu token."; return }
             let token = std.mem.take(mut a.secret)
+            a.stop_qr()
             a.start(false)
             a.fx.push(.LogIn { token, remember: .Some(a.remember) })
         }
-        .TryDemo => { a.start(true); a.apply(demo_ready()) }
+        .QrStart => { a.qr = .Loading; a.login_error = ""; a.fx.push(.Qr(.Start)) }
+        .QrStop => a.stop_qr()
+        .TryDemo => {
+            a.stop_qr()
+            a.start(true)
+            a.apply(demo_ready())
+        }
         .LogOut => {
             let forget = !a.demo
             a.leave("")
@@ -413,8 +437,30 @@ priv fn App.arrived(mut a: App, move m: discord.Message) {
     if channel == a.channel { a.rebuild_list(0) }
 }
 
+priv fn App.stop_qr(mut a: App) {
+    if a.qr is .Off { return }
+    a.qr = .Off
+    a.fx.push(.Qr(.Stop))
+}
+
+/// Takes a step of a QR login. One that comes after it was given up changes nothing.
+priv fn App.qr_step(mut a: App, move step: discord.QrStep) {
+    if !(a.screen is .Login) || a.qr is .Off { return }
+    match move step {
+        .Code(text) => a.qr = try { QrView.Code(qr.encode(text)?) } catch { qr.TooLong { .. } => .Failed("El código no cabe.") }
+        .Scanned(who) => a.qr = .Scanned(who)
+        .Failed(why) => a.qr = .Failed(why)
+        .Token(token) => {
+            a.qr = .Off
+            a.start(false)
+            a.fx.push(.LogIn { token, remember: .Some(a.remember) })
+        }
+    }
+}
+
 /// Takes one of Discord's updates.
 pub fn App.apply(mut a: App, move u: discord.Update) {
+    if u is .Qr(step) { a.qr_step(step.clone()); return }
     // (What was on its way when you left is for no one.)
     if a.screen is .Login { return }
     match move u {
@@ -423,6 +469,7 @@ pub fn App.apply(mut a: App, move u: discord.Update) {
             .Refused(why) => { a.leave(why); a.fx.push(.LogOut { forget: false }) }
             _ => a.link = link.clone()
         }
+        .Qr(_) => {}
         .LoggedOut => { a.leave("Discord cerró la sesión. Inicia sesión de nuevo."); a.fx.push(.LogOut { forget: true }) }
         .Ready(r) => {
             let discord.Ready { user, guilds, dms } = move r

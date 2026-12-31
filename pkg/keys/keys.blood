@@ -1,0 +1,74 @@
+/// A 2048-bit RSA key, and opening what was sealed for it with OAEP and SHA-256.
+namespace keys
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// This system's cryptography isn't wired to BloodCord.
+    Unsupported,
+    Failed,
+}
+
+/// A key pair. [[Key.wipe]] it when done.
+pub struct Key {
+    /// The private key, in the form its maker uses.
+    pub secret: Vec<u8>
+    /// The public number, 256 bytes, big-endian.
+    pub modulus: Vec<u8>
+}
+
+/// Overwrites the private key.
+pub fn Key.wipe(mut k: Key) { std.Vec.zeroize(mut k.secret) }
+
+/// The public key as DER (SubjectPublicKeyInfo), exponent 65537.
+pub fn Key.public_der(k: Key) -> Vec<u8> {
+    let out: Vec<u8> = [
+        0x30, 0x82, 0x01, 0x22, 0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00
+        0x03, 0x82, 0x01, 0x0F, 0x00, 0x30, 0x82, 0x01, 0x0A, 0x02, 0x82, 0x01, 0x01, 0x00
+    ]
+    out.push_bytes(k.modulus)
+    out.push_bytes([0x02, 0x03, 0x01, 0x00, 0x01])
+    out
+}
+
+/// Makes and uses keys.
+pub shareable service Maker {
+    fn create() -> Key fails { Error }
+    /// What `sealed` holds.
+    fn open(k: Key, sealed: [u8]) -> Vec<u8> fails { Error }
+}
+
+/// The C side: see keys.h.
+shareable extern service Sys {
+    priv fn create(mut secret: [u8], mut secret_len: u64, mut modulus: [u8]) -> i32 = "bloodcord_keys_create"
+    priv fn open(secret: [u8], sealed: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bloodcord_keys_open"
+}
+
+/// Room for the private key: Windows' form takes 539 bytes.
+priv const SECRET_ROOM: u64 = 1024
+
+priv fn check(code: i32) fails { Error } {
+    if code == 1 { fail .Unsupported }
+    if code != 0 { fail .Failed }
+}
+
+/// The system's own cryptography.
+pub layer Maker.System: Maker needs { Sys } {
+    fn create() -> Key fails { Error } {
+        let room: Vec<u8> = Vec.filled(SECRET_ROOM, 0)
+        defer std.Vec.zeroize(mut room)
+        let modulus: Vec<u8> = Vec.filled(256, 0)
+        let len: u64 = 0
+        check(Sys.create(mut room, mut len, mut modulus))?
+        if len == 0 || len > SECRET_ROOM { fail .Failed }
+        Key { secret: room.view_of()[0..len].to_vec(), modulus }
+    }
+
+    fn open(k: Key, sealed: [u8]) -> Vec<u8> fails { Error } {
+        let room: Vec<u8> = Vec.filled(256, 0)
+        defer std.Vec.zeroize(mut room)
+        let len: u64 = 0
+        check(Sys.open(k.secret, sealed, mut room, mut len))?
+        if len > 256 { fail .Failed }
+        room.view_of()[0..len].to_vec()
+    }
+}

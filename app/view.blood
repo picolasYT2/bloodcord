@@ -58,13 +58,19 @@ priv fn draw_login(a: App, mut v: ui.View<Msg>) {
     let warn = v.style(ink(13.0, ui.FACE_MEDIUM, 0xF0B232))
     let bad = v.style(ink(13.0, ui.FACE_MEDIUM, 0xFA777C))
     let field = v.style(ui.Style { bg: .Some(paint(RAIL)), radius: 6.0, pad: ui.Insets.xy(12.0, 8.0), color: .Some(paint(INK)) })
-    let main = v.style(action(BLURPLE, 0x4752C4))
+    let main_wide = v.style(ui.Style { text_align: .Some(.Center), ..action(BLURPLE, 0x4752C4) })
     let plain = v.style(action(RAISED, 0x4E5058))
     v.col("root", ui.Box { h: .Fill, align: .Center, justify: .Center, style: root }) { mut v =>
         v.col("card", ui.Box { w: .Fixed(480.0), gap: 14.0, style: card }) { mut v =>
             v.text("title", "BloodCord", title)
-            v.text_box("what", "Cliente no oficial de Discord. Prueba el modo demo sin cuenta, o entra con el token de tu cuenta.", .Fill, .Hug, text)
+            if !(a.qr is .Off) {
+                draw_qr(a, mut v)
+                return
+            }
+            v.text_box("what", "Cliente no oficial de Discord. Prueba el modo demo sin cuenta, o entra escaneando un código con el móvil.", .Fill, .Hug, text)
             v.text_box("risk", "Usar un cliente no oficial va contra las normas de Discord y pueden suspender tu cuenta. El cifrado de Blood no está auditado.", .Fill, .Hug, warn)
+            v.button_box("qr", "Entrar con código QR", .Fill, .Hug, main_wide, .QrStart)
+            v.text("or", "O con el token de tu cuenta:", muted)
             // The field stays empty: what is typed goes to the state and is never drawn.
             let spec = ui.FieldSpec { style: field, h: .Fixed(38.0) }
             v.field("token", "Escribe o pega aquí tu token", "", spec, { move t => Msg.TokenTyped(t) })
@@ -77,8 +83,61 @@ priv fn draw_login(a: App, mut v: ui.View<Msg>) {
             ui.kit.switch(mut v, "remember", "Recordar en este equipo", a.remember, .RememberFlipped, .Dark)
             if !a.login_error.is_empty() { v.text_box("error", a.login_error, .Fill, .Hug, bad) }
             v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
-                v.button_styled("login", "Iniciar sesión", main, .LogIn)
+                v.button_styled("login", "Entrar con el token", plain, .LogIn)
                 v.button_styled("demo", "Probar el modo demo", plain, .TryDemo)
+            }
+        }
+    }
+}
+
+/// The side of a module of the QR code, in points.
+priv const MODULE: f32 = 6.0
+
+priv fn draw_qr(a: App, mut v: ui.View<Msg>) {
+    let text = v.style(ink(13.5, ui.FACE_REGULAR, INK))
+    let strong = v.style(ink(15.0, ui.FACE_SEMIBOLD, BRIGHT))
+    let warn = v.style(ink(13.0, ui.FACE_MEDIUM, 0xF0B232))
+    let bad = v.style(ink(13.5, ui.FACE_MEDIUM, 0xFA777C))
+    let main = v.style(action(BLURPLE, 0x4752C4))
+    let plain = v.style(action(RAISED, 0x4E5058))
+    match a.qr {
+        .Off => {}
+        .Loading => v.text("state", "Pidiendo un código a Discord…", strong)
+        .Code(code) => {
+            v.text_box("how", "En la app de Discord del móvil: tu foto → Ajustes → Escanear código QR. Apunta aquí y confirma en el móvil.", .Fill, .Hug, text)
+            v.row("middle", ui.Box { justify: .Center }) { mut v => draw_code(code, mut v) }
+            v.text_box("care", "Escanea solo el código de tu propia pantalla: quien te mande uno para escanear quiere entrar en tu cuenta.", .Fill, .Hug, warn)
+        }
+        .Scanned(who) => {
+            v.text("state", if who.is_empty() { "Código escaneado" } else { "Hola, $who" }, strong)
+            v.text_box("how", "Confirma el inicio de sesión en el móvil.", .Fill, .Hug, text)
+        }
+        .Failed(why) => v.text_box("error", why, .Fill, .Hug, bad)
+    }
+    v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+        if a.qr is .Failed(_) { v.button_styled("again", "Nuevo código", main, .QrStart) }
+        v.button_styled("back", "Volver", plain, .QrStop)
+    }
+}
+
+/// Draws a QR code, dark on white, with the four light modules around it that readers need.
+priv fn draw_code(code: qr.Code, mut v: ui.View<Msg>) {
+    let dark = v.style(filled(0x000000))
+    let paper = v.style(ui.Style { bg: .Some(paint(0xFFFFFF)), pad: ui.Insets.all(4.0 * MODULE) })
+    let side = (code.size + 8).to_f32() * MODULE
+    v.col("code", ui.Box { w: .Fixed(side), h: .Fixed(side), style: paper }) { mut v =>
+        for y in 0..code.size {
+            v.row_ix(y, ui.Box { h: .Fixed(MODULE) }) { mut v =>
+                // One box for each run of the same shade.
+                let from: u64 = 0
+                while from < code.size {
+                    let to = from + 1
+                    let on = code.is_dark(from, y)
+                    while to < code.size && code.is_dark(to, y) == on { to += 1 }
+                    let style = if on { dark } else { ui.StyleId.none() }
+                    v.rect("$from", ui.Box { w: .Fixed((to - from).to_f32() * MODULE), h: .Fixed(MODULE), style })
+                    from = to
+                }
             }
         }
     }
