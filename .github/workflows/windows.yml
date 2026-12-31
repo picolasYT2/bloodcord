@@ -1,0 +1,102 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_SHA256: "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
+  LLVM_VERSION: "21.1.8"
+  LLVM_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install LLVM (SHA-256 checked)
+        run: |
+          $name = "clang+llvm-$env:LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
+          $file = Join-Path $env:RUNNER_TEMP "llvm.tar.xz"
+          curl.exe -fsSL --retry 3 -o $file "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$name"
+          if ($LASTEXITCODE -ne 0) { throw "LLVM download failed" }
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:LLVM_SHA256) { throw "LLVM SHA-256 mismatch" }
+          New-Item -ItemType Directory -Force C:\llvm | Out-Null
+          tar.exe -xf $file --strip-components=1 -C C:\llvm
+          if ($LASTEXITCODE -ne 0) { throw "LLVM extraction failed" }
+          "C:\llvm\bin" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Blood (SHA-256 checked)
+        run: |
+          $base = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION"
+          $zip = Join-Path $env:RUNNER_TEMP "blood.zip"
+          curl.exe -fsSL --retry 3 -o $zip "$base/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Blood download failed" }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:BLOOD_SHA256) { throw "Blood SHA-256 mismatch" }
+          Expand-Archive $zip -DestinationPath C:\blood
+          $exe = Get-ChildItem C:\blood -Recurse -Filter blood.exe | Select-Object -First 1
+          if (-not $exe) { throw "blood.exe is not in the archive" }
+          $exe.DirectoryName | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Enter the MSVC and Windows SDK environment
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio C++ tools not found" }
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($v in "INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir") {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if ($val) { "$v=$val" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+
+      - run: blood --version
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+
+      - name: Build BloodCord.exe
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          blood build app.main -o out\BloodCord.exe
+
+      - name: Open the window and check that it stays up
+        run: |
+          $p = Start-Process out\BloodCord.exe -PassThru
+          Start-Sleep -Seconds 8
+          $p.Refresh()
+          if ($p.HasExited) { throw "BloodCord.exe exited early with code $($p.ExitCode)" }
+          Write-Host "window title: '$($p.MainWindowTitle)'"
+          if ($p.MainWindowTitle -ne "BloodCord") { Stop-Process $p; throw "the BloodCord window did not open" }
+          [void]$p.CloseMainWindow()
+          if (-not $p.WaitForExit(10000)) { Stop-Process $p; throw "the window did not close" }
+          if ($p.ExitCode -ne 0) { throw "exit code $($p.ExitCode)" }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: BloodCord-windows-x64
+          path: |
+            out/BloodCord.exe
+            LICENSE
+          if-no-files-found: error
