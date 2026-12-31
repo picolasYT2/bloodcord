@@ -1,0 +1,11 @@
+namespace app
+
+test "the first frame lays out the title and the quit button inside the window" {
+    let w = ui.Scene.open<Msg>(64, 1100.0, 700.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(State {}, mut sh, ui.OutlineText {}, draw)
+    let root = ui.key("root")
+    assert w.rect_of(root.child("title")).is_some()
+    let .Some(quit) = w.rect_of(root.child("quit")) else { assert false; return }
+    assert quit.w > 0.0 && quit.x >= 0.0 && quit.x + quit.w <= 1100.0
+}

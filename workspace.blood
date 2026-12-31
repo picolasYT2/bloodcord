@@ -1,0 +1,5 @@
+/// BloodCord: a desktop Discord client written in Blood, ported in parts from RustCord.
+Workspace {
+    toolchain: "0.0.28"
+    members: ["app"]
+}

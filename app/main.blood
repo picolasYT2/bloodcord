@@ -1,0 +1,28 @@
+/// BloodCord's window: what it draws and how it answers clicks and keys.
+namespace app
+
+@derive(Copy, Eq) pub enum Msg { Quit }
+@derive(Copy) pub struct State {}
+
+/// Draws the whole window from the state.
+pub fn draw(_s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: root }) { mut v =>
+        v.text("title", "BloodCord", title)
+        v.text("note", "Cliente no oficial de Discord", muted)
+        v.button("quit", "Salir", .Quit)
+    }
+}
+
+/// Changes the state after a message.
+pub fn on(mut _s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg { .Quit => cmds.quit() }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("BloodCord", 1100.0, 700.0, State {}, draw, on) }
+}
