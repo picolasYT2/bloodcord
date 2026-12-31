@@ -291,3 +291,16 @@ test "a token that comes after going back logs nobody in" {
     a.apply(.Qr(.Token("la.clave")))
     assert a.screen is .Login && a.fx.is_empty()
 }
+
+test "a captcha leads to Discord's page, whose login logs in" {
+    let a = App.new(0, 1000)
+    a.on(.QrStart)
+    a.apply(.Qr(.Captcha))
+    assert a.qr is .Captcha
+    a.fx.clear()
+    a.on(.PageStart)
+    assert a.qr is .Page && a.fx == [Fx.Qr(.Page)]
+    a.fx.clear()
+    a.apply(.Qr(.Token("la.clave")))
+    assert a.screen is .Main && a.fx == [Fx.LogIn { token: "la.clave", remember: .Some(true) }]
+}

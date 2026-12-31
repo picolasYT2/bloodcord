@@ -45,7 +45,7 @@ fn resume_login(mut a: App) needs { vault.Store } {
 }
 
 /// Does what the state asked for. True when the window is to close.
-priv fn perform(mut a: App, w: Wires) -> bool needs { std.sys.Clock, vault.Store } {
+priv fn perform(mut a: App, w: Wires) -> bool needs { std.sys.Clock, vault.Store, weblogin.Window } {
     let quit = false
     for fx in move std.mem.take(mut a.fx) {
         match move fx {
@@ -55,7 +55,10 @@ priv fn perform(mut a: App, w: Wires) -> bool needs { std.sys.Clock, vault.Store
                 let _ = w.rest.send(.Do(job))
             }
             .Watch(g) => if !a.demo { let _ = w.gateway.send(.Watch(g)) }
-            .Qr(order) => { let _ = w.qr.send(order) }
+            .Qr(order) => {
+                let _ = w.qr.send(order)
+                if order is .Stop { weblogin.Window.close(false) }
+            }
             .LogIn { token, remember } => {
                 if remember is .Some(keep) { if keep { keep_token(mut a, token) } else { forget_token(mut a) } }
                 let _ = w.rest.send(.Login(token.clone()))
@@ -74,7 +77,7 @@ priv fn perform(mut a: App, w: Wires) -> bool needs { std.sys.Clock, vault.Store
 }
 
 /// Runs the window until it closes.
-priv fn run_window(mut a: App, w: Wires) -> u8 needs { ui.WindowHost, std.sys.Clock, vault.Store } {
+priv fn run_window(mut a: App, w: Wires) -> u8 needs { ui.WindowHost, std.sys.Clock, vault.Store, weblogin.Window } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.set_idle_wait_ms(LOOK_MS)
@@ -128,6 +131,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host, ui.WindowHost, tls.Unaudited, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks,
         vault.Sys, vault.Store.System, keys.Sys, keys.Maker.System,
+        weblogin.Sys, weblogin.Window.System,
         http.ClientFetch(http.ClientFetchConfig.default()),
     } {
         let wall = std.sys.Clock.wall()
@@ -148,6 +152,7 @@ pub fn main() -> u8 {
             std.sync.Channel.close(w.gateway)
             std.sync.Channel.close(w.rest)
             std.sync.Channel.close(w.qr)
+            weblogin.Window.close(true)
             // (Not waiting for a connection or an answer that is under way.)
             gateway.cancel()
             rest.cancel()

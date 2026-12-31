@@ -4,6 +4,7 @@ out/
 *.dll
 *.pdb
 *.lib
+!pkg/weblogin/vendor/lib/*.lib
 *.exp
 *.o
 *.obj

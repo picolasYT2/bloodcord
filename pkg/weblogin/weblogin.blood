@@ -1,0 +1,49 @@
+/// Opens Discord's login page in a window and brings back the login the page gets.
+namespace weblogin
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// This system has no web view wired to BloodCord.
+    Unsupported,
+    /// Windows' WebView2 isn't installed.
+    NoRuntime,
+    Failed,
+}
+
+/// The login window.
+pub shareable service Window {
+    /// Shows `site` + `page` until the page is signed in, and returns the token it uses; `.None`
+    /// if the window was closed before. `site` is like "https://discord.com": the window shows
+    /// no other, and only requests under `site` + "/api/" are looked at.
+    fn login(site: str, page: str) -> Option<str> fails { Error }
+    /// Closes the window if one is open; after `for_good`, none opens again.
+    fn close(for_good: bool)
+}
+
+/// The C side: see web.h.
+shareable extern service Sys {
+    priv fn login(site: [u8], page: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bloodcord_web_login"
+    priv fn close(for_good: u32) = "bloodcord_web_close"
+}
+
+priv const ROOM: u64 = 512
+
+/// The system's own web view.
+pub layer Window.System: Window needs { Sys } {
+    fn login(site: str, page: str) -> Option<str> fails { Error } {
+        let room: Vec<u8> = Vec.filled(ROOM, 0)
+        defer std.Vec.zeroize(mut room)
+        let len: u64 = 0
+        match Sys.login(site, page, mut room, mut len) {
+            0 => {}
+            1 => return .None
+            2 => fail .Unsupported
+            3 => fail .NoRuntime
+            _ => fail .Failed
+        }
+        if len == 0 || len > ROOM { fail .Failed }
+        .Some(std.text.from_utf8_lossy(room.view_of()[0..len]))
+    }
+
+    fn close(for_good: bool) { Sys.close(if for_good { 1 } else { 0 }) }
+}

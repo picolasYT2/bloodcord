@@ -16,6 +16,8 @@ pub enum Msg {
     LogIn,
     /// Show a new QR code.
     QrStart,
+    /// Open Discord's login page.
+    PageStart,
     QrStop,
     TryDemo,
     LogOut,
@@ -55,6 +57,10 @@ pub enum QrView {
     /// Not asked for.
     Off,
     Loading,
+    /// Discord's page is open in its window.
+    Page,
+    /// Discord wants a captcha.
+    Captcha,
     Code(qr.Code),
     /// Scanned by this person; the phone has yet to approve.
     Scanned(str),
@@ -339,6 +345,7 @@ pub fn App.on(mut a: App, move msg: Msg) {
             a.fx.push(.LogIn { token, remember: .Some(a.remember) })
         }
         .QrStart => { a.qr = .Loading; a.login_error = ""; a.fx.push(.Qr(.Start)) }
+        .PageStart => { a.qr = .Page; a.login_error = ""; a.fx.push(.Qr(.Page)) }
         .QrStop => a.stop_qr()
         .TryDemo => {
             a.stop_qr()
@@ -449,6 +456,7 @@ priv fn App.qr_step(mut a: App, move step: discord.QrStep) {
     match move step {
         .Code(text) => a.qr = try { QrView.Code(qr.encode(text)?) } catch { qr.TooLong { .. } => .Failed("El código no cabe.") }
         .Scanned(who) => a.qr = .Scanned(who)
+        .Captcha => a.qr = .Captcha
         .Failed(why) => a.qr = .Failed(why)
         .Token(token) => {
             a.qr = .Off

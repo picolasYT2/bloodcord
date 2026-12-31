@@ -17,13 +17,21 @@ pub enum QrStep {
     Scanned(str),
     /// Approved: the token.
     Token(str),
+    /// Approved, but Discord wants a captcha, which its login page can ask.
+    Captcha,
     /// It ended without a login, and why.
     Failed(str),
 }
 
-/// What the QR worker is told.
+/// What the login worker is told.
 @derive(Copy, Eq)
-pub enum QrOrder { Start, Stop }
+pub enum QrOrder {
+    /// Show a new QR code.
+    Start,
+    /// Open Discord's login page.
+    Page,
+    Stop,
+}
 
 /// One QR login without its socket.
 struct Remote {
@@ -98,19 +106,39 @@ fn Remote.tick(mut r: Remote, now: u64, mut out: Vec<str>) -> bool {
     true
 }
 
-/// Shows QR codes when told to, one login at a time, until its channel closes.
-pub fn qr_worker(place: Place, orders: std.sync.Channel<QrOrder>, updates: std.sync.Channel<Update>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, keys.Maker } {
-    let again = false
-    loop {
-        if !again {
-            match try orders.recv() {
-                .Ok(.Start) => {}
-                .Ok(.Stop) => continue
-                .Err(_) => return
-            }
+/// Discord's login page: password, QR code and captcha are between it and the person.
+priv fn page_login(place: Place) -> QrStep needs { weblogin.Window } {
+    let site = match place { .Discord => "https://discord.com", .Local { rest, .. } => "http://127.0.0.1:$rest" }
+    try {
+        if weblogin.Window.login(site, "/login")? is .Some(token) {
+            .Token(token)
+        } else {
+            .Failed("Se cerró la ventana antes de iniciar sesión.")
         }
-        again = false
+    } catch {
+        weblogin.Error.Unsupported => .Failed("La página de Discord solo se puede abrir en Windows por ahora.")
+        weblogin.Error.NoRuntime => .Failed("Falta WebView2 en este equipo. Instálalo desde la web de Microsoft (WebView2 Runtime).")
+        weblogin.Error.Failed => .Failed("No se pudo abrir la página de Discord.")
+    }
+}
+
+/// Logs in by QR code or by Discord's page when told to, one at a time, until its channel closes.
+pub fn qr_worker(place: Place, orders: std.sync.Channel<QrOrder>, updates: std.sync.Channel<Update>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, keys.Maker, weblogin.Window } {
+    let next: Option<QrOrder> = .None
+    loop {
+        let order = next ?? (orders.recv() ?? return)
+        next = .None
+        match order {
+            .Stop => continue
+            .Page => {
+                // (Given up already: no window for no one.)
+                if orders.try_recv().ok() is .Some(newer) { next = .Some(newer); continue }
+                tell(updates, .Qr(page_login(place)))
+                continue
+            }
+            .Start => {}
+        }
         let key = try { keys.Maker.create()? } catch {
             keys.Error.Unsupported => { tell(updates, .Qr(.Failed("El código QR solo funciona en Windows por ahora."))); continue }
             keys.Error.Failed => { tell(updates, .Qr(.Failed("Windows no pudo crear la clave para el código QR."))); continue }
@@ -120,14 +148,14 @@ pub fn qr_worker(place: Place, orders: std.sync.Channel<QrOrder>, updates: std.s
         r.key.wipe()
         match move end {
             .Step(s) => tell(updates, .Qr(s))
-            .Again => again = true
+            .Again(o) => next = .Some(o)
             .Stopped => {}
             .Closed => return
         }
     }
 }
 
-priv enum QrEnd { Step(QrStep), Again, Stopped, Closed }
+priv enum QrEnd { Step(QrStep), Again(QrOrder), Stopped, Closed }
 
 priv fn remote_login(place: Place, mut r: Remote, orders: std.sync.Channel<QrOrder>, updates: std.sync.Channel<Update>) -> QrEnd
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, keys.Maker } {
@@ -160,8 +188,8 @@ priv fn remote_talk(mut conn: http.WsConn, mut r: Remote, orders: std.sync.Chann
     let out: Vec<str> = []
     loop {
         match orders.try_recv() {
-            .Ok(.Start) => return .End(.Again)
             .Ok(.Stop) => return .End(.Stopped)
+            .Ok(o) => return .End(.Again(o))
             .Err(.Closed) => return .End(.Closed)
             .Err(.Empty) => {}
         }
@@ -200,7 +228,7 @@ priv fn redeem(place: Place, r: Remote, ticket: str) -> QrStep needs { http.Clie
     let body = "{\"ticket\":${std.json.encode<str>(ticket)}}"
     let text = match try api.call(mut limits, .Post, "/users/@me/remote-auth/login", .Some(body)) {
         .Ok(t) => t
-        .Err(.Captcha) => return .Failed("Discord pide un captcha para entrar así, y BloodCord no los resuelve. Puedes entrar con tu token.")
+        .Err(.Captcha) => return .Captcha
         .Err(.LoggedOut) => return .Failed("Discord no aceptó el inicio de sesión.")
         .Err(e) => return .Failed(e.explain())
     }

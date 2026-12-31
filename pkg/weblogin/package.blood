@@ -1,0 +1,19 @@
+/// `weblogin`: Discord's own login page in a window of its own (Microsoft Edge WebView2), for
+/// when Discord wants a captcha: the person at the PC solves it there. Windows x64 only.
+Package {
+    name: "weblogin"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bloodcord_web_*"]
+        common: Link { include_dirs: ["."] }
+        windows: Link {
+            c_sources: ["web_win.c"]
+            include_dirs: ["vendor/include"]
+            c_flags: ["-std=c17", "-Wall", "-Wextra"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["WebView2LoaderStatic", "ole32", "user32", "gdi32", "shell32", "advapi32", "version"]
+        }
+        linux: Link { c_sources: ["web_none.c"], c_flags: ["-std=c17", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["web_none.c"], c_flags: ["-std=c17", "-Wall", "-Wextra"] }
+    }
+}

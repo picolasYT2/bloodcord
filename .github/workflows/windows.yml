@@ -99,4 +99,5 @@ jobs:
           path: |
             out/BloodCord.exe
             LICENSE
+            pkg/weblogin/vendor/LICENSE.txt
           if-no-files-found: error

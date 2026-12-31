@@ -1,0 +1,38 @@
+/// The login window for real, on a page served by this computer.
+namespace discord
+
+/// Serves `page` once. (A browser opens connections it may not use: each gets little time.)
+priv fn serve_page(listener: std.os.Fd, page: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let whole = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${page.len()}\r\nConnection: close\r\n\r\n$page"
+    fake_rest_once(listener, whole, http.read_deadline(std.sys.Clock.now(), 2000))
+}
+
+@target(os: "windows")
+@timeout(ms: 90000)
+test "the window brings the login its page uses, and nothing when it is closed" {
+    provide {
+        std.sys.Host, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks, weblogin.Sys, weblogin.Window.System,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        // First a request elsewhere and one with no real login, then the login; and it tries to leave.
+        let page = "<script>location.href='http://localhost:1/';fetch('/otra',{headers:{Authorization:'no.es.de.la.api.123456789'}});fetch('/api/v9/a',{headers:{Authorization:'corta'}});setTimeout(()=>fetch('/api/v9/users/@me',{headers:{Authorization:'clave.de.prueba.0123456789'}}),500)</script>"
+        let empty = "<p>nada</p>"
+        let (got, none) = scope {
+            let server = fork { while !std.tasks.scope_cancelled() { let _ = serve_page(listener, page) } }
+            let got = try weblogin.Window.login(site, "/login")
+            server.cancel()
+            // Closed as soon as the page has been asked for.
+            let closer = fork {
+                while !serve_page(listener, empty).starts_with("GET /login") {}
+                weblogin.Window.close(false)
+            }
+            let none = try weblogin.Window.login(site, "/login")
+            closer.join_ok()
+            (got, none)
+        }
+        assert got == .Ok(.Some("clave.de.prueba.0123456789"))
+        assert none == .Ok(.None)
+    }
+}

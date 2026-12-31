@@ -1,0 +1,9 @@
+namespace weblogin
+
+@target(os: "linux")
+test "a system without a web view says so" {
+    provide { Sys, Window.System } {
+        Window.close(false)
+        assert (try Window.login("https://discord.com", "/login")) == .Err(.Unsupported)
+    }
+}

@@ -10,6 +10,12 @@ layer FakeKeys: keys.Maker {
     }
 }
 
+/// A login window where the person signs in at once.
+layer FakeWindow: weblogin.Window {
+    fn login(site: str, page: str) -> Option<str> { .Some("$site$page") }
+    fn close(for_good: bool) { let _ = for_good }
+}
+
 priv fn fake_seal(text: str) -> str { std.enc.base64_str([b ^ 0xFF for b in std.bytes.of_str(text)], .Standard) }
 
 priv fn fake_print() -> str {
@@ -22,6 +28,7 @@ priv fn heard(m: std.sync.Channel<Update>) -> str {
         .Ok(.Qr(.Code(c))) => "code $c"
         .Ok(.Qr(.Scanned(who))) => "scanned $who"
         .Ok(.Qr(.Token(t))) => "token $t"
+        .Ok(.Qr(.Captcha)) => "captcha"
         .Ok(.Qr(.Failed(why))) => why.clone()
         _ => "nothing"
     }
@@ -62,7 +69,7 @@ priv fn fake_remote_talk(listener: std.os.Fd, end: str, dl: u64) -> Vec<str>
 
 test "a scanned and approved code brings the token, and a cancelled one says so" {
     provide {
-        std.sys.Host, tls.Unaudited, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, FakeKeys,
+        std.sys.Host, tls.Unaudited, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, FakeKeys, FakeWindow,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let gateway = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
@@ -93,6 +100,8 @@ test "a scanned and approved code brings the token, and a cancelled one says so"
                 let _ = orders.send(.Start)
                 for _i in 0..3 { seen.push(heard(updates)) }
             }
+            let _ = orders.send(.Page)
+            seen.push(heard(updates))
             let a = phone.join_ok()
             let b = server.join_ok()
             std.sync.Channel.close(orders)
@@ -101,8 +110,9 @@ test "a scanned and approved code brings the token, and a cancelled one says so"
         }
         let code = "code https://discord.com/ra/${fake_print()}"
         assert seen[0] == code && seen[1] == "scanned yo" && seen[2] == "token la.clave"
-        assert seen[3] == code && seen[5].contains("captcha")
+        assert seen[3] == code && seen[5] == "captcha"
         assert seen[6] == code && seen[8] == "Se canceló desde el móvil."
+        assert seen[9] == "token http://127.0.0.1:${std.sys.Net.local_port(rest)?}/login"
         assert said[0] == "GET /?v=2 HTTP/1.1" && said[1] == "https://discord.com"
         assert said[2].starts_with("{\"op\":\"init\",\"encoded_public_key\":\"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA")
         assert said[3] == "{\"op\":\"nonce_proof\",\"nonce\":\"dW4gbm9uY2U_Pg\"}"

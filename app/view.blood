@@ -60,6 +60,7 @@ priv fn draw_login(a: App, mut v: ui.View<Msg>) {
     let field = v.style(ui.Style { bg: .Some(paint(RAIL)), radius: 6.0, pad: ui.Insets.xy(12.0, 8.0), color: .Some(paint(INK)) })
     let main_wide = v.style(ui.Style { text_align: .Some(.Center), ..action(BLURPLE, 0x4752C4) })
     let plain = v.style(action(RAISED, 0x4E5058))
+    let plain_wide = v.style(ui.Style { text_align: .Some(.Center), ..action(RAISED, 0x4E5058) })
     v.col("root", ui.Box { h: .Fill, align: .Center, justify: .Center, style: root }) { mut v =>
         v.col("card", ui.Box { w: .Fixed(480.0), gap: 14.0, style: card }) { mut v =>
             v.text("title", "BloodCord", title)
@@ -70,6 +71,7 @@ priv fn draw_login(a: App, mut v: ui.View<Msg>) {
             v.text_box("what", "Cliente no oficial de Discord. Prueba el modo demo sin cuenta, o entra escaneando un código con el móvil.", .Fill, .Hug, text)
             v.text_box("risk", "Usar un cliente no oficial va contra las normas de Discord y pueden suspender tu cuenta. El cifrado de Blood no está auditado.", .Fill, .Hug, warn)
             v.button_box("qr", "Entrar con código QR", .Fill, .Hug, main_wide, .QrStart)
+            v.button_box("page", "Entrar en la página de Discord", .Fill, .Hug, plain_wide, .PageStart)
             v.text("or", "O con el token de tu cuenta:", muted)
             // The field stays empty: what is typed goes to the state and is never drawn.
             let spec = ui.FieldSpec { style: field, h: .Fixed(38.0) }
@@ -103,6 +105,14 @@ priv fn draw_qr(a: App, mut v: ui.View<Msg>) {
     match a.qr {
         .Off => {}
         .Loading => v.text("state", "Pidiendo un código a Discord…", strong)
+        .Page => {
+            v.text("state", "Inicia sesión en la ventana de Discord", strong)
+            v.text_box("how", "Es la página oficial de Discord, abierta en otra ventana. Entra con tu contraseña o con su código QR y resuelve allí el captcha si te lo pide. Al terminar, la ventana se cierra sola.", .Fill, .Hug, text)
+        }
+        .Captcha => {
+            v.text("state", "Discord quiere comprobar que eres una persona", strong)
+            v.text_box("how", "Abre su página de inicio de sesión, entra otra vez y resuelve allí el captcha. El código que escaneaste ya no sirve.", .Fill, .Hug, text)
+        }
         .Code(code) => {
             v.text_box("how", "En la app de Discord del móvil: tu foto → Ajustes → Escanear código QR. Apunta aquí y confirma en el móvil.", .Fill, .Hug, text)
             v.row("middle", ui.Box { justify: .Center }) { mut v => draw_code(code, mut v) }
@@ -115,6 +125,7 @@ priv fn draw_qr(a: App, mut v: ui.View<Msg>) {
         .Failed(why) => v.text_box("error", why, .Fill, .Hug, bad)
     }
     v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+        if a.qr is .Captcha { v.button_styled("page", "Abrir la página de Discord", main, .PageStart) }
         if a.qr is .Failed(_) { v.button_styled("again", "Nuevo código", main, .QrStart) }
         v.button_styled("back", "Volver", plain, .QrStop)
     }
