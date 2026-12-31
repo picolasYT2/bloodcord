@@ -1,0 +1,2 @@
+/// `qr`: draws text as a QR code.
+Package { name: "qr", caps: [] }

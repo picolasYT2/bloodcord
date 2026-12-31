@@ -1,0 +1,250 @@
+/// QR codes (ISO/IEC 18004) for short texts: byte mode, error correction M, versions 1 to 6,
+/// which hold up to 106 bytes.
+namespace qr
+
+/// The text is longer than 106 bytes.
+@derive(Copy, Eq, Show)
+pub struct TooLong { len: u64 }
+
+/// A square of dark and light modules, without the light margin (four modules) it needs.
+@derive(Eq)
+pub struct Code {
+    pub size: u64
+    priv cells: Vec<u8>
+}
+
+priv const DARK: u8 = 1
+/// Part of a fixed pattern: neither data nor masked.
+priv const FIXED: u8 = 2
+
+/// How each version from 1 splits its data: blocks, data bytes in each, error bytes in each.
+priv const SPLIT: [(u64, u64, u64); 6] = [(1, 16, 10), (1, 28, 16), (1, 44, 26), (2, 32, 18), (2, 43, 24), (4, 27, 16)]
+
+/// Whether the module at column `x`, row `y` is dark.
+pub fn Code.is_dark(c: Code, x: u64, y: u64) -> bool { c.cells[y * c.size + x] & DARK != 0 }
+
+priv fn Code.fix(mut c: Code, x: u64, y: u64, dark: bool) {
+    c.cells[y * c.size + x] = if dark { DARK | FIXED } else { FIXED }
+}
+
+/// Multiplies in GF(256) with the polynomial 0x11D.
+priv fn times(a: u8, b: u8) -> u8 {
+    let x: u64 = a.to_u64()
+    let y: u64 = b.to_u64()
+    let out: u64 = 0
+    while y != 0 {
+        if y & 1 != 0 { out = out ^ x }
+        x = x << 1
+        if x & 0x100 != 0 { x = x ^ 0x11D }
+        y = y >> 1
+    }
+    out.to_u8()
+}
+
+/// The Reed-Solomon error bytes of `data`.
+priv fn error_bytes(data: [u8], count: u64) -> Vec<u8> {
+    // The generator's coefficients after the leading 1.
+    let gen: Vec<u8> = Vec.filled(count, 0)
+    gen[count - 1] = 1
+    let root: u8 = 1
+    for _i in 0..count {
+        for j in 0..count {
+            let next: u8 = if j + 1 < count { gen[j + 1] } else { 0 }
+            gen[j] = times(gen[j], root) ^ next
+        }
+        root = times(root, 2)
+    }
+    let rem: Vec<u8> = Vec.filled(count, 0)
+    for b in data {
+        let factor = b ^ rem[0]
+        for j in 0..count {
+            let next: u8 = if j + 1 < count { rem[j + 1] } else { 0 }
+            rem[j] = next ^ times(gen[j], factor)
+        }
+    }
+    rem
+}
+
+/// The bytes drawn for `text`: its data and error bytes, interleaved by block.
+priv fn codewords(text: [u8], split: (u64, u64, u64)) -> Vec<u8> {
+    let (blocks, per, ec) = split
+    let total = blocks * per
+    // Mode 0100, the length in 8 bits, the text, then the end mark: all half a byte off.
+    let data: Vec<u8> = []
+    let carry: u64 = 4
+    data.push(((carry << 4) | (text.len() >> 4)).to_u8())
+    carry = text.len() & 15
+    for b in text {
+        data.push(((carry << 4) | (b.to_u64() >> 4)).to_u8())
+        carry = b.to_u64() & 15
+    }
+    data.push((carry << 4).to_u8())
+    let pad = false
+    while data.len() < total {
+        data.push(if pad { 0x11 } else { 0xEC })
+        pad = !pad
+    }
+    let errors: Vec<Vec<u8>> = []
+    for k in 0..blocks { errors.push(error_bytes(data.view_of()[k * per..(k + 1) * per], ec)) }
+    let out: Vec<u8> = []
+    for i in 0..per { for k in 0..blocks { out.push(data[k * per + i]) } }
+    for i in 0..ec { for k in 0..blocks { out.push(errors[k][i]) } }
+    out
+}
+
+/// Draws a 7×7 finder with its light border, its middle at (`cx`, `cy`).
+priv fn Code.finder(mut c: Code, cx: i64, cy: i64) {
+    let size = c.size.to_i64()
+    for dy in -4i64..=4 {
+        for dx in -4i64..=4 {
+            let (x, y) = (cx + dx, cy + dy)
+            if x < 0 || y < 0 || x >= size || y >= size { continue }
+            let far = std.num.max(std.i64.abs(dx), std.i64.abs(dy))
+            c.fix(x.to_u64(), y.to_u64(), far != 2 && far != 4)
+        }
+    }
+}
+
+/// The 15 format bits for error correction M and `mask`.
+priv fn format_bits(mask: u64) -> u64 {
+    let rem = mask
+    for _i in 0..10u64 { rem = (rem << 1) ^ ((rem >> 9) * 0x537) }
+    ((mask << 10) | (rem & 0x3FF)) ^ 0x5412
+}
+
+priv fn Code.format(mut c: Code, mask: u64) {
+    let bits = format_bits(mask)
+    let n = c.size
+    for i in 0..15u64 {
+        let on = (bits >> i) & 1 != 0
+        // Around the top left finder, skipping the timing lines.
+        if i < 6 { c.fix(8, i, on) } else if i < 8 { c.fix(8, i + 1, on) } else if i == 8 { c.fix(7, 8, on) } else { c.fix(14 - i, 8, on) }
+        // And again beside the other two.
+        if i < 8 { c.fix(n - 1 - i, 8, on) } else { c.fix(8, n - 15 + i, on) }
+    }
+    c.fix(8, n - 8, true)
+}
+
+priv fn masked(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0
+        1 => y % 2 == 0
+        2 => x % 3 == 0
+        3 => (x + y) % 3 == 0
+        4 => (x / 3 + y / 2) % 2 == 0
+        5 => x * y % 2 + x * y % 3 == 0
+        6 => (x * y % 2 + x * y % 3) % 2 == 0
+        _ => ((x + y) % 2 + x * y % 3) % 2 == 0
+    }
+}
+
+priv fn Code.with_mask(c: Code, mask: u64) -> Code {
+    let out = Code { size: c.size, cells: c.cells.clone() }
+    for y in 0..c.size {
+        for x in 0..c.size {
+            let i = y * c.size + x
+            if out.cells[i] & FIXED == 0 && masked(mask, x, y) { out.cells[i] = out.cells[i] ^ DARK }
+        }
+    }
+    out.format(mask)
+    out
+}
+
+/// How hard a code is to read, by the standard's four rules; less is better.
+priv fn Code.penalty(c: Code) -> u64 {
+    let n = c.size
+    let score: u64 = 0
+    let dark: u64 = 0
+    for turn in 0..2u64 {
+        for a in 0..n {
+            let run: u64 = 0
+            let last = false
+            // The last eleven modules, to find what looks like a finder.
+            let seen: u64 = 0
+            for b in 0..n {
+                let on = if turn == 0 { c.is_dark(b, a) } else { c.is_dark(a, b) }
+                if turn == 0 && on { dark += 1 }
+                if b > 0 && on == last { run += 1 } else { run = 1 }
+                if run == 5 { score += 3 } else if run > 5 { score += 1 }
+                last = on
+                seen = ((seen << 1) | if on { 1 } else { 0 }) & 0x7FF
+                if b >= 10 && (seen == 0x5D0 || seen == 0x05D) { score += 40 }
+            }
+        }
+    }
+    for y in 0..n - 1 {
+        for x in 0..n - 1 {
+            let on = c.is_dark(x, y)
+            if c.is_dark(x + 1, y) == on && c.is_dark(x, y + 1) == on && c.is_dark(x + 1, y + 1) == on { score += 3 }
+        }
+    }
+    let share = dark * 100 / (n * n)
+    let off = if share > 50 { share - 50 } else { 50 - share }
+    score + off / 5 * 10
+}
+
+/// The code for `text`.
+pub fn encode(text: str) -> Code fails { TooLong } {
+    let len = text.len()
+    let version: u64 = 0
+    for v in 1..=6u64 {
+        let (blocks, per, _) = SPLIT[v - 1]
+        if version == 0 && len + 2 <= blocks * per { version = v }
+    }
+    if version == 0 { fail TooLong { len } }
+    let bytes = codewords(text, SPLIT[version - 1])
+    let n = 17 + version * 4
+    let c = Code { size: n, cells: Vec.filled(n * n, 0) }
+    for i in 0..n {
+        c.fix(6, i, i % 2 == 0)
+        c.fix(i, 6, i % 2 == 0)
+    }
+    let edge = n.to_i64() - 4
+    c.finder(3, 3)
+    c.finder(edge, 3)
+    c.finder(3, edge)
+    if version > 1 {
+        let m = n - 7
+        for y in m - 2..=m + 2 {
+            for x in m - 2..=m + 2 {
+                let edge_or_middle = x == m - 2 || x == m + 2 || y == m - 2 || y == m + 2 || (x == m && y == m)
+                c.fix(x, y, edge_or_middle)
+            }
+        }
+    }
+    // Keeps the format's place free of data.
+    c.format(0)
+    c.fill(bytes)
+    let best = c.with_mask(0)
+    let least = best.penalty()
+    for mask in 1..8u64 {
+        let next = c.with_mask(mask)
+        let score = next.penalty()
+        if score < least { least = score; best = move next }
+    }
+    best
+}
+
+/// Lays the bits in pairs of columns, right to left, up and down by turns.
+priv fn Code.fill(mut c: Code, bytes: Vec<u8>) {
+    let n = c.size
+    let bit: u64 = 0
+    let up = true
+    let right = n - 1
+    loop {
+        // (The timing column belongs to no pair.)
+        if right == 6 { right = 5 }
+        for step in 0..n {
+            let y = if up { n - 1 - step } else { step }
+            for x in [right, right - 1] {
+                let i = y * n + x
+                if c.cells[i] & FIXED != 0 || bit >= bytes.len() * 8 { continue }
+                if (bytes[bit / 8].to_u64() >> (7 - bit % 8)) & 1 != 0 { c.cells[i] = DARK }
+                bit += 1
+            }
+        }
+        up = !up
+        if right < 2 { return }
+        right -= 2
+    }
+}
