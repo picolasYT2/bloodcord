@@ -1,0 +1,6 @@
+<!doctype html><body style="background:#fff;font:20px sans-serif"><p id=o>inicio</p>
+<button id=b style="position:absolute;left:20px;top:80px;width:200px;height:60px">boton</button>
+<iframe src="http://localhost:8099/dbg/frame.html" style="position:absolute;left:20px;top:160px;width:300px;height:80px"></iframe>
+<div style="position:absolute;left:20px;top:270px" class="h-captcha" data-sitekey="10000000-ffff-ffff-ffff-000000000001" data-callback="done"></div>
+<script>const say=t=>{o.textContent+=' | '+t;fetch('/log/'+encodeURIComponent(t))};b.onclick=()=>say('boton');function done(){say('captcha')};onmessage=e=>{if(e.data==='marco')say('marco')};onerror=m=>say('error '+m)</script>
+<script src="https://js.hcaptcha.com/1/api.js" async defer></script>

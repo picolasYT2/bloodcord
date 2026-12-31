@@ -14,8 +14,6 @@
 #include <wchar.h>
 #include "WebView2.h"
 #include "web.h"
-#include <stdio.h>
-#define T(...) do { fprintf(stderr, "[web %lu] ", GetTickCount()); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); fflush(stderr); } while (0)
 
 enum { TOKEN_CAP = 512, URL_CAP = 512, LOOK_MS = 100, LOOK_TIMER = 1 };
 
@@ -82,7 +80,6 @@ static BOOL take_token(const wchar_t *value) {
 static HRESULT STDMETHODCALLTYPE on_request(ICoreWebView2WebResourceRequestedEventHandler *self, ICoreWebView2 *view,
                                             ICoreWebView2WebResourceRequestedEventArgs *args) {
     (void)self; (void)view;
-    T("request");
     if (g.token_len) return S_OK;
     ICoreWebView2WebResourceRequest *request = NULL;
     ICoreWebView2HttpRequestHeaders *headers = NULL;
@@ -111,7 +108,6 @@ static HRESULT STDMETHODCALLTYPE on_navigation(ICoreWebView2NavigationStartingEv
     (void)self; (void)view;
     LPWSTR uri = NULL;
     BOOL ok = SUCCEEDED(ICoreWebView2NavigationStartingEventArgs_get_Uri(args, &uri)) && uri && on_site(uri);
-    T("navigation %ls ok=%d", uri, ok);
     if (!ok) ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
     CoTaskMemFree(uri);
     return S_OK;
@@ -136,7 +132,6 @@ static void fit(void) {
 static HRESULT STDMETHODCALLTYPE on_controller(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *self,
                                                HRESULT result, ICoreWebView2Controller *controller) {
     (void)self;
-    T("controller %lx", result);
     if (FAILED(result) || !controller) { finish(WEB_FAILED); return S_OK; }
     ICoreWebView2Controller_AddRef(controller);
     g.controller = controller;
@@ -167,7 +162,6 @@ HANDLER(CoreWebView2CreateCoreWebView2ControllerCompletedHandler, controller_han
 static HRESULT STDMETHODCALLTYPE on_environment(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *self,
                                                 HRESULT result, ICoreWebView2Environment *env) {
     (void)self;
-    T("environment %lx", result);
     if (FAILED(result) || !env) { finish(WEB_FAILED); return S_OK; }
     ICoreWebView2Environment_AddRef(env);
     g.env = env;
@@ -199,9 +193,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
         case WM_TIMER:
             if (g_close || g_quit) DestroyWindow(window);
             return 0;
-        case WM_CLOSE: T("close"); DestroyWindow(window); return 0;
+        case WM_CLOSE: DestroyWindow(window); return 0;
         case WM_DESTROY:
-            T("destroy");
             KillTimer(window, LOOK_TIMER);
             if (g.controller) ICoreWebView2Controller_Close(g.controller);
             PostQuitMessage(0);
@@ -273,14 +266,12 @@ static DWORD WINAPI run(void *unused) {
     } else {
         g.status = WEB_FAILED;
     }
-    T("loop over");
     HANDLE browser = g.browser ? OpenProcess(SYNCHRONIZE, FALSE, g.browser) : NULL;
     if (g.view) ICoreWebView2_Release(g.view);
     if (g.controller) ICoreWebView2Controller_Release(g.controller);
     if (g.env) ICoreWebView2Environment_Release(g.env);
     remove_profile(browser);
     if (browser) CloseHandle(browser);
-    T("cleaned");
     CoUninitialize();
     return 0;
 }

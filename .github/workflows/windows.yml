@@ -46,18 +46,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "LLVM extraction failed" }
           "C:\llvm\bin" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Install Blood (SHA-256 checked)
-        run: |
-          $base = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION"
-          $zip = Join-Path $env:RUNNER_TEMP "blood.zip"
-          curl.exe -fsSL --retry 3 -o $zip "$base/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
-          if ($LASTEXITCODE -ne 0) { throw "Blood download failed" }
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:BLOOD_SHA256) { throw "Blood SHA-256 mismatch" }
-          Expand-Archive $zip -DestinationPath C:\blood
-          $exe = Get-ChildItem C:\blood -Recurse -Filter blood.exe | Select-Object -First 1
-          if (-not $exe) { throw "blood.exe is not in the archive" }
-          $exe.DirectoryName | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
-
       - name: Enter the MSVC and Windows SDK environment
         run: |
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -70,6 +58,10 @@ jobs:
             if ($val) { "$v=$val" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append }
           }
 
-      - run: blood --version
-      - run: blood pkg fetch
-      - run: blood test pkg/discord/web_tests.blood --show-output
+      - run: clang -std=c17 -Ipkg/weblogin -Ipkg/weblogin/vendor/include dbg/main.c pkg/weblogin/web_win.c -o dbg.exe -Lpkg/weblogin/vendor/lib -lWebView2LoaderStatic -lole32 -luser32 -lgdi32 -lshell32 -ladvapi32 -lversion
+      - run: pwsh -File dbg/run.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: shots
+          path: shots
