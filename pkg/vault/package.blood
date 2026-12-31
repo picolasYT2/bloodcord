@@ -1,0 +1,13 @@
+/// `vault`: keeps the login token in the system's own store for secrets. On Windows that is the
+/// Credential Manager; other systems have none here yet, and nothing is ever written to a file.
+Package {
+    name: "vault"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bloodcord_vault_*"]
+        common: Link { include_dirs: ["."] }
+        windows: Link { c_sources: ["vault_win.c"], c_flags: ["-std=c17", "-Wall", "-Wextra"], libs: ["advapi32"] }
+        linux: Link { c_sources: ["vault_none.c"], c_flags: ["-std=c17", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["vault_none.c"], c_flags: ["-std=c17", "-Wall", "-Wextra"] }
+    }
+}

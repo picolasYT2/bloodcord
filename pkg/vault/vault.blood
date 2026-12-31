@@ -1,0 +1,79 @@
+/// Keeps one secret per name in the system's store for secrets.
+namespace vault
+
+/// The most a secret may hold: what the Windows Credential Manager takes.
+pub const MAX_SECRET: u64 = 2560
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// This system has no store BloodCord knows.
+    Unsupported,
+    /// The store refused.
+    Failed,
+}
+
+/// A store for secrets.
+pub service Store {
+    /// Keeps `secret` under `name`, in place of what was there.
+    fn save(name: str, secret: str) fails { Error }
+    /// The secret under `name`; `.None` if there is none.
+    fn load(name: str) -> Option<str> fails { Error }
+    /// Removes the secret under `name`, if there is one.
+    fn forget(name: str) fails { Error }
+}
+
+/// The C side: see vault.h.
+extern service Sys {
+    priv fn save(name: [u8], secret: [u8]) -> i32 = "bloodcord_vault_save"
+    priv fn load(name: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bloodcord_vault_load"
+    priv fn forget(name: [u8]) -> i32 = "bloodcord_vault_forget"
+}
+
+priv const OK: i32 = 0
+priv const NOTHING: i32 = 1
+priv const UNSUPPORTED: i32 = 2
+
+priv fn fault(code: i32) -> Error { if code == UNSUPPORTED { .Unsupported } else { .Failed } }
+
+/// The system's own store.
+pub layer Store.System: Store needs { Sys } {
+    fn save(name: str, secret: str) fails { Error } {
+        let code = Sys.save(name, secret)
+        if code != OK { fail fault(code) }
+    }
+
+    fn load(name: str) -> Option<str> fails { Error } {
+        let room: Vec<u8> = Vec.filled(MAX_SECRET, 0)
+        defer std.Vec.zeroize(mut room)
+        let len: u64 = 0
+        let code = Sys.load(name, mut room, mut len)
+        // (Where nothing can be kept, nothing is.)
+        if code == NOTHING || code == UNSUPPORTED { return .None }
+        if code != OK || len > MAX_SECRET { fail fault(code) }
+        try { .Some(std.text.from_utf8_slice(room[0..len])?) } catch { std.Malformed { .. } => fail .Failed }
+    }
+
+    fn forget(name: str) fails { Error } {
+        let code = Sys.forget(name)
+        if code != OK && code != NOTHING && code != UNSUPPORTED { fail fault(code) }
+    }
+}
+
+priv fn release_kept(move kept: std.sync.Shared<std.sync.Mutex<Map<str, str>>>) {
+    std.sync.Shared.release_mutex(move kept)
+}
+
+/// A store that lasts as long as its scope, for tests.
+pub layer Store.Memory: Store {
+    let kept: std.sync.Shared<std.sync.Mutex<Map<str, str>>> = std.sync.Shared.new_mutex<Map<str, str>>(Map.new())
+    defer release_kept(move kept)
+
+    fn save(name: str, secret: str) fails { Error } {
+        if secret.is_empty() || secret.len() > MAX_SECRET { fail .Failed }
+        std.sync.Shared.with_mutex(kept, { mut m => m.insert(name.clone(), secret.clone()) })
+    }
+
+    fn load(name: str) -> Option<str> { std.sync.Shared.with_mutex(kept, { mut m => m.get_cloned(name) }) }
+
+    fn forget(name: str) { std.sync.Shared.with_mutex(kept, { mut m => { let _ = m.remove(name) } }) }
+}

@@ -1,0 +1,36 @@
+namespace vault
+
+/// Saves, replaces, reads and removes a secret.
+priv fn round_trip(name: str) needs { Store } fails { Error } {
+    Store.forget(name)?
+    assert Store.load(name)? == .None
+    Store.save(name, "uno")?
+    assert Store.load(name)? == .Some("uno")
+    Store.save(name, "dos ñ")?
+    assert Store.load(name)? == .Some("dos ñ")
+    Store.forget(name)?
+    assert Store.load(name)? == .None
+    Store.forget(name)?
+}
+
+test "the memory store keeps, replaces and forgets" {
+    provide { Store.Memory } { round_trip("a")? }
+}
+
+@target(os: "windows")
+test "the Windows Credential Manager keeps, replaces and forgets" {
+    provide { Sys, Store.System } {
+        round_trip("BloodCord/prueba-automática")?
+        assert (try Store.save("BloodCord/prueba-automática", "")) == .Err(.Failed)
+        assert (try Store.save("BloodCord/prueba-automática", std.text.repeat("x", 2561))) == .Err(.Failed)
+    }
+}
+
+@target(os: "linux")
+test "a system without a store says so on saving, and holds nothing" {
+    provide { Sys, Store.System } {
+        assert (try Store.save("BloodCord/prueba", "x")) == .Err(.Unsupported)
+        assert Store.load("BloodCord/prueba")? == .None
+        Store.forget("BloodCord/prueba")?
+    }
+}
