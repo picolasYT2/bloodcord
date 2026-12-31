@@ -1,0 +1,104 @@
+/// An invented account, to try BloodCord without one: servers, channels, people and answers.
+namespace app
+
+priv const DEMO_ME: u64 = 1
+
+priv fn person(id: u64) -> discord.User {
+    let name = match id { 1 => "Tú (demo)", 2 => "Ana", 3 => "Leo", 4 => "Marta", _ => "Bot de avisos" }
+    let username = match id { 1 => "demo", 2 => "ana", 3 => "leo", 4 => "marta", _ => "avisos" }
+    discord.User { id, username, global_name: name, bot: id > 4 }
+}
+
+priv fn channel(guild: u64, id: u64, name: str, position: i64, parent: u64, kind: discord.ChannelKind) -> discord.Channel {
+    discord.Channel { id, guild_id: guild, name: name.clone(), position, parent_id: parent, kind }
+}
+
+/// READY as the demo account gets it.
+pub fn demo_ready() -> discord.Update {
+    let everyone = 1u64 << 10 | 1u64 << 11
+    let news = channel(100, 113, "anuncios", 0, 0, .News)
+    news.topic = "Aquí solo escribe el equipo"
+    news.overwrites = [discord.Overwrite { id: 100, deny: 1 << 11 }]
+    let hidden = channel(100, 114, "secreto", 9, 0, .Text)
+    hidden.overwrites = [discord.Overwrite { id: 100, deny: 1 << 10 }]
+    let general = channel(100, 111, "general", 1, 110, .Text)
+    general.topic = "Para hablar de todo un poco"
+    let workshop = discord.Guild {
+        id: 100, name: "Taller de Blood", owner_id: 2
+        roles: [discord.Role { id: 100, permissions: everyone }]
+        channels: [
+            move news, move hidden
+            channel(100, 110, "Charla", 1, 0, .Category)
+            move general
+            channel(100, 112, "ayuda", 2, 110, .Text)
+            channel(100, 115, "Sala de voz", 3, 110, .Voice)
+        ]
+    }
+    let games = discord.Guild {
+        id: 200, name: "Juegos de mesa", owner_id: 3
+        roles: [discord.Role { id: 200, permissions: everyone }]
+        channels: [channel(200, 211, "partidas", 0, 0, .Text), channel(200, 212, "reglas", 1, 0, .Text)]
+    }
+    .Ready(discord.Ready {
+        user: person(DEMO_ME)
+        guilds: [move workshop, move games]
+        dms: [
+            discord.Channel { id: 301, kind: .Dm, recipients: [person(2)], last_message_id: 30 }
+            discord.Channel { id: 302, kind: .Group, name: "Plan del finde", recipients: [person(3), person(4)], last_message_id: 20 }
+        ]
+    })
+}
+
+/// How many messages each demo channel holds.
+priv const DEMO_HISTORY: u64 = 120
+
+/// Message number `n` (from 1) of a demo channel.
+priv fn demo_message(channel: u64, n: u64) -> discord.Message {
+    let lines: [str; 10] = [
+        "¡Buenas! ¿Cómo va eso?"
+        "Muy bien, probando el modo demo de BloodCord."
+        "Aquí los mensajes son inventados: nada sale de tu ordenador."
+        "Este es más largo a propósito, para ver cómo se parten las líneas cuando un mensaje no cabe en el ancho de la ventana y tiene que seguir en la siguiente, y en la siguiente, hasta que se acaba."
+        "Una lista:\n• primero\n• segundo\n• tercero"
+        "👍 😀 también hay emojis"
+        "<@1> mira esto"
+        "¿Quedamos a las ocho?"
+        "Vale, allí estaré."
+        "Subo la foto."
+    ]
+    let author = if n % 11 == 0 { 5 } else { 1 + (n / 2) % 4 }
+    // Three minutes apart, up to noon of 31 December 2026.
+    let at = 1_798_718_400 - (DEMO_HISTORY - std.num.min(n, DEMO_HISTORY)).to_i64() * 180
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 })
+    let m = discord.Message {
+        id: channel * 1000 + n, channel_id: channel, author: person(author)
+        content: lines[n % 10].clone(), timestamp: stamp, edited: n % 17 == 0
+    }
+    if n % 10 == 6 { m.mentions = [person(1)] }
+    if n % 10 == 9 { m.attachments = [discord.Attachment { name: "foto.png", url: "", size: 245_760 }] }
+    if n % 10 == 8 && n > 1 { m.reply = .Some(discord.Reply { id: m.id - 1, author: "Leo", content: "¿Quedamos a las ocho?" }) }
+    m
+}
+
+/// What the demo answers to `job` at `now` (RFC 3339). `nth` counts the messages sent before.
+pub fn demo_answer(job: discord.Job, nth: u64, now: str) -> Vec<discord.Update> {
+    match job {
+        .Load { channel, before } => {
+            let end = if before == 0 { DEMO_HISTORY } else { std.num.min(before % 1000 - 1, DEMO_HISTORY) }
+            let start = if end > discord.PAGE { end - discord.PAGE } else { 0 }
+            let messages = [demo_message(channel, n) for n in start + 1..end + 1]
+            [.Page { channel, older: before != 0, messages }]
+        }
+        .Send { channel, content, nonce } => {
+            let mine = discord.Message {
+                id: channel * 1000 + 200 + nth * 2, channel_id: channel, author: person(DEMO_ME)
+                content: content.clone(), timestamp: now.clone(), nonce: nonce.clone()
+            }
+            let reply = discord.Message {
+                id: mine.id + 1, channel_id: channel, author: person(2)
+                content: "(respuesta de ejemplo) Recibido: $content", timestamp: now.clone()
+            }
+            [.Sent { nonce: nonce.clone(), message: move mine }, .MessageNew(move reply)]
+        }
+    }
+}

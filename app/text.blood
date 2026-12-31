@@ -1,0 +1,116 @@
+/// How messages read on screen: names instead of IDs, and times in your zone.
+namespace app
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+/// Messages by the same person this close together share one heading.
+priv const TOGETHER_NS: i64 = 420_000_000_000
+
+/// When a message was sent; `.None` if Discord's text can't be read.
+priv fn moment(stamp: str) -> Option<std.time.Timestamp> {
+    try { .Some(std.time.parse_rfc3339(stamp)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// "14:05".
+pub fn clock_text(stamp: str, zone: i64) -> str {
+    let .Some(t) = moment(stamp) else { return "" }
+    std.time.format_civil(std.time.at_offset(t, zone), "%H:%M")
+}
+
+/// "31/12/2026".
+pub fn day_text(stamp: str, zone: i64) -> str {
+    let .Some(t) = moment(stamp) else { return "" }
+    std.time.format_civil(std.time.at_offset(t, zone), "%d/%m/%Y")
+}
+
+/// Whether `m` goes under the heading of `before`.
+pub fn goes_together(before: discord.Message, m: discord.Message) -> bool {
+    if before.author.id != m.author.id || m.reply.is_some() || m.kind != 0 { return false }
+    match (moment(before.timestamp), moment(m.timestamp)) {
+        (.Some(a), .Some(b)) => b.ns - a.ns >= 0 && b.ns - a.ns < TOGETHER_NS
+        _ => false
+    }
+}
+
+/// "245 KB".
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { "$bytes B" } else if bytes < 1024 * 1024 { "${bytes / 1024} KB" } else { "${bytes / (1024 * 1024)} MB" }
+}
+
+/// Two letters at most, for someone's or something's picture.
+pub fn initials(name: str) -> str {
+    let out = ""
+    let start = true
+    let taken: u64 = 0
+    for c in name.chars() {
+        let n: u32 = c
+        if n == 32 { start = true; continue }
+        if start && taken < 2 && n != 40 { std.text.push_char(mut out, c); taken += 1 }
+        start = false
+    }
+    if out.is_empty() { "?" } else { out }
+}
+
+/// Discord's marks as words: `<@1>` is a person, `<#2>` a channel, `<:name:3>` an emoji.
+/// `channel_name` gives a channel's name, or "".
+pub fn plain_text(m: discord.Message, channel_name: u64 -> str) -> str {
+    let src = m.content
+    if !src.contains("<") { return src.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < src.len() {
+        let open = std.bytes.find_byte(src, at, src.len(), '<')
+        out.push(src[at..open])
+        if open == src.len() { break }
+        let close = std.bytes.find_byte(src, open, src.len(), '>')
+        let words = if close < src.len() { mark_words(src[open + 1..close].clone(), m, channel_name) } else { "" }
+        if words.is_empty() {
+            out.push("<")
+            at = open + 1
+        } else {
+            out.push(words)
+            at = close + 1
+        }
+    }
+    out
+}
+
+/// What the inside of a `<…>` says; "" if it is only text.
+priv fn mark_words(mark: str, m: discord.Message, channel_name: u64 -> str) -> str {
+    if mark.starts_with("@&") { return if digits(mark[2..mark.len()].clone()) == 0 { "" } else { "@rol" } }
+    if mark.starts_with("@") {
+        let from: u64 = if mark.starts_with("@!") { 2 } else { 1 }
+        let id = digits(mark[from..mark.len()].clone())
+        if id == 0 { return "" }
+        for u in m.mentions { if u.id == id { return "@${u.shown()}" } }
+        return "@alguien"
+    }
+    if mark.starts_with("#") {
+        let id = digits(mark[1..mark.len()].clone())
+        if id == 0 { return "" }
+        let name = channel_name(id)
+        return if name.is_empty() { "#canal" } else { "#$name" }
+    }
+    let parts = mark.split(":")
+    if parts.len() == 3 && (parts[0] == "" || parts[0] == "a") && digits(parts[2]) != 0 { return ":${parts[1]}:" }
+    ""
+}
+
+priv fn digits(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// The words for messages Discord writes itself; "" for ordinary ones.
+pub fn system_words(m: discord.Message) -> str {
+    let who = m.author.shown()
+    match m.kind {
+        0 | 19 | 20 | 23 => ""
+        1 => "$who añadió a alguien al grupo."
+        2 => "$who salió del grupo."
+        3 => "$who inició una llamada."
+        4 => "$who cambió el nombre del grupo: ${m.content}"
+        5 => "$who cambió el icono del grupo."
+        6 => "$who fijó un mensaje."
+        7 => "$who se unió al servidor."
+        8 | 9 | 10 | 11 => "$who ha mejorado el servidor."
+        18 => "$who creó un hilo: ${m.content}"
+        _ => if m.content.is_empty() { "Mensaje de un tipo que BloodCord aún no muestra." } else { "" }
+    }
+}

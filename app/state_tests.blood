@@ -1,0 +1,269 @@
+namespace app
+
+/// The demo account, opened, with everything it asks for answered.
+priv fn demo() -> App {
+    let a = App.new(0, 1000)
+    a.on(.TryDemo)
+    answer_all(mut a)
+    a
+}
+
+/// Answers what the state asked for as the demo does, until it asks for nothing.
+priv fn answer_all(mut a: App) {
+    while !a.fx.is_empty() {
+        for fx in move std.mem.take(mut a.fx) {
+            if move fx is .Do(job) {
+                for u in move demo_answer(job, a.nonce % 1000, "2026-12-31T12:30:00Z") { a.apply(move u) }
+            }
+        }
+    }
+}
+
+priv fn page_len(a: App, channel: u64) -> u64 {
+    if a.pages.get_view(channel) is .Some(p) { p.messages.len() } else { 0 }
+}
+
+/// A real login that got READY, with nothing answered.
+priv fn logged_in() -> App {
+    let a = App.new(0, 1000)
+    a.on(.TokenTyped("clave"))
+    a.on(.LogIn)
+    a.fx.clear()
+    a.apply(demo_ready())
+    a
+}
+
+test "the demo opens the newest direct message with its history" {
+    let a = demo()
+    assert a.screen is .Main && a.demo
+    assert a.channel == 301 && page_len(a, 301) == 50
+    assert a.list.len() == 50
+}
+
+test "a server lists its channels under their categories, without those you can't see" {
+    let a = demo()
+    a.on(.OpenGuild(100))
+    answer_all(mut a)
+    assert [r.title.clone() for r in a.side] == ["anuncios", "Charla", "general", "ayuda", "Sala de voz"]
+    assert a.side[1].category
+    assert a.channel == 113 && !a.can_write()
+    a.on(.OpenChannel(112))
+    assert a.can_write()
+}
+
+test "each server remembers the channel that was open" {
+    let a = demo()
+    a.on(.OpenGuild(100))
+    a.on(.OpenChannel(112))
+    a.on(.OpenGuild(200))
+    assert a.channel == 211
+    a.on(.OpenGuild(100))
+    assert a.channel == 112
+}
+
+test "a message shows as on its way, then once as sent" {
+    let a = demo()
+    a.on(.Drafted("  hola  "))
+    a.on(.SendDraft)
+    assert a.draft == "" && a.sending.len() == 1 && a.sending[0].content == "hola"
+    assert a.list.len() == 51
+    answer_all(mut a)
+    assert a.sending.is_empty()
+    // The message and the demo's answer.
+    assert page_len(a, 301) == 52
+}
+
+test "a message that arrives by both ways is there once" {
+    let a = logged_in()
+    a.apply(.Page { channel: 301, older: false, messages: [] })
+    a.on(.Drafted("hola"))
+    a.on(.SendDraft)
+    let nonce = a.sending[0].nonce.clone()
+    let m = discord.Message { id: 9000, channel_id: 301, author: discord.User { id: 1 }, content: "hola", nonce: nonce.clone() }
+    a.apply(.MessageNew(m.clone()))
+    assert a.sending.is_empty()
+    a.apply(.Sent { nonce, message: m })
+    assert page_len(a, 301) == 1
+}
+
+test "messages that come out of order end up in order" {
+    let a = logged_in()
+    a.apply(.Page { channel: 301, older: false, messages: [] })
+    for id in [5u64, 9, 7] { a.apply(.MessageNew(discord.Message { id, channel_id: 301 })) }
+    let .Some(p) = a.pages.get_view(301) else { assert false; return }
+    assert [m.id for m in p.messages] == [5, 7, 9]
+}
+
+test "a failed message stays, can be tried again with the same nonce, or dropped" {
+    let a = logged_in()
+    a.on(.Drafted("hola"))
+    a.on(.SendDraft)
+    let nonce = a.sending[0].nonce.clone()
+    a.apply(.SendFailed { channel: 301, nonce: nonce.clone(), why: "sin red" })
+    assert a.sending[0].error == "sin red"
+    a.fx.clear()
+    a.on(.Retry(nonce.clone()))
+    assert a.fx == [Fx.Do(.Send { channel: 301, content: "hola", nonce: nonce.clone() })]
+    a.apply(.SendFailed { channel: 301, nonce: nonce.clone(), why: "sin red" })
+    a.on(.Discard(nonce))
+    assert a.sending.is_empty()
+}
+
+test "empty and overlong messages aren't sent" {
+    let a = demo()
+    a.on(.Drafted("   "))
+    a.on(.SendDraft)
+    assert a.sending.is_empty()
+    a.on(.Drafted(std.text.repeat("ñ", 2001)))
+    a.on(.SendDraft)
+    assert a.sending.is_empty() && a.note.contains("2001") && !a.draft.is_empty()
+    a.on(.Drafted(std.text.repeat("ñ", 2000)))
+    a.on(.SendDraft)
+    assert a.sending.len() == 1
+}
+
+test "a message elsewhere marks its channel and server unread until it is opened" {
+    let a = demo()
+    a.apply(.MessageNew(discord.Message { id: 9, channel_id: 112, author: discord.User { id: 3 } }))
+    assert a.unread.contains(112) && a.guild_unread(a.guilds[0]) && !a.dms_unread()
+    a.on(.OpenGuild(100))
+    a.on(.OpenChannel(112))
+    assert !a.unread.contains(112)
+    // Your own, from another device, isn't news.
+    a.apply(.MessageNew(discord.Message { id: 10, channel_id: 111, author: discord.User { id: 1 } }))
+    assert !a.unread.contains(111)
+}
+
+test "edits and deletions change what is there" {
+    let a = demo()
+    a.apply(.MessageEdited { channel: 301, id: 301_120, content: "cambiado" })
+    let .Some(p) = a.pages.get_view(301) else { assert false; return }
+    assert p.messages[49].content == "cambiado" && p.messages[49].edited
+    a.apply(.MessageGone { channel: 301, id: 301_120 })
+    assert page_len(a, 301) == 49 && a.list.len() == 49
+}
+
+test "a refused token goes back to the login and is forgotten; its text is gone" {
+    let a = App.new(0, 1000)
+    a.on(.TokenTyped(" \"mfa.abc\"\n"))
+    assert a.secret == "mfa.abc"
+    a.on(.LogIn)
+    assert a.secret.is_empty()
+    assert a.fx == [Fx.LogIn { token: "mfa.abc", remember: .Some(true) }]
+    a.fx.clear()
+    a.apply(.Link(.BadLogin))
+    assert a.screen is .Login && !a.login_error.is_empty()
+    assert a.fx == [Fx.LogOut { forget: true }]
+    // What the old login still brings changes nothing.
+    a.apply(demo_ready())
+    assert a.screen is .Login && a.guilds.is_empty()
+}
+
+test "logging in without a token asks for one" {
+    let a = App.new(0, 1000)
+    a.on(.LogIn)
+    assert a.fx.is_empty() && !a.login_error.is_empty()
+}
+
+test "the demo never asks to log in, and leaving it forgets no token" {
+    let a = App.new(0, 1000)
+    a.on(.TryDemo)
+    a.on(.OpenGuild(100))
+    for fx in a.fx { assert !(fx is .LogIn { .. }) }
+    a.fx.clear()
+    a.on(.LogOut)
+    assert a.fx == [Fx.LogOut { forget: false }]
+}
+
+test "a page that fails says so and can be asked for again" {
+    let a = logged_in()
+    a.fx.clear()
+    a.apply(.PageFailed { channel: 301, why: "Missing Access" })
+    let .Some(p) = a.pages.get_view(301) else { assert false; return }
+    assert p.error == "Missing Access"
+    a.on(.Reload)
+    assert a.fx == [Fx.Do(.Load { channel: 301, before: 0 })]
+}
+
+test "READY after a new session keeps the open channel and the draft" {
+    let a = demo()
+    a.on(.OpenGuild(100))
+    a.on(.OpenChannel(112))
+    a.on(.Drafted("a medias"))
+    a.fx.clear()
+    a.apply(demo_ready())
+    assert a.guild == 100 && a.channel == 112 && a.draft == "a medias"
+    assert a.fx.contains(Fx.Do(.Load { channel: 112, before: 0 }))
+}
+
+test "leaving a server closes it, and one that is only down stays" {
+    let a = demo()
+    a.on(.OpenGuild(200))
+    a.apply(.GuildGone(200))
+    assert a.guild == 0 && a.guilds.len() == 1 && a.channel == 301
+    assert discord.Update.from_event("GUILD_DELETE", "{\"id\":\"100\",\"unavailable\":true}", 1) == .None
+}
+
+test "marks read as names" {
+    let m = discord.Message {
+        content: "<@!2> y <@9> en <#111>, <#5> <a:fiesta:77> <@&4> 1 < 2 > 0 <", mentions: [discord.User { id: 2, username: "ana" }]
+    }
+    assert plain_text(m, { id => if id == 111 { "general" } else { "" } }) == "@ana y @alguien en #general, #canal :fiesta: @rol 1 < 2 > 0 <"
+}
+
+test "messages close in time by one person go together" {
+    let a = discord.Message { author: discord.User { id: 2 }, timestamp: "2026-12-31T10:00:00+00:00" }
+    let b = discord.Message { author: discord.User { id: 2 }, timestamp: "2026-12-31T10:06:59+00:00" }
+    let c = discord.Message { author: discord.User { id: 2 }, timestamp: "2026-12-31T10:07:00+00:00" }
+    let d = discord.Message { author: discord.User { id: 3 }, timestamp: "2026-12-31T10:00:01+00:00" }
+    assert goes_together(a, b) && !goes_together(a, c) && !goes_together(a, d)
+    assert !goes_together(a, discord.Message { author: discord.User { id: 2 }, timestamp: "ayer" })
+}
+
+test "times are shown in your zone" {
+    assert clock_text("2026-12-31T23:30:00+00:00", 3600) == "00:30"
+    assert day_text("2026-12-31T23:30:00+00:00", 3600) == "01/01/2027"
+    assert clock_text("nada", 0) == ""
+}
+
+/// A window without a screen, with the list measured until it is still.
+priv fn settled(mut w: ui.Scene<Msg>, mut a: App, mut sh: ui.FakeShell) {
+    for _i in 0..20 {
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a, mut v) })
+        if !settle_in(mut a, w) { return }
+    }
+    assert false
+}
+
+test "the window keeps the newest message in view, and older ones load on scrolling up" {
+    let a = demo()
+    let w = ui.Scene.open<Msg>(1024, 1100.0, 700.0)
+    let sh = ui.FakeShell {}
+    settled(mut w, mut a, mut sh)
+    let list = messages_id()
+    let .Some(area) = w.rect_of(list) else { assert false; return }
+    let .Some(last) = w.rect_of(list.index(49)) else { assert false; return }
+    assert std.f32.abs(last.y + last.h - (area.y + area.h)) < 1.5
+    // Up to the first one there: the page before it is asked for, and the view stays.
+    a.on(.Scrolled(-100_000.0))
+    assert !a.stick
+    answer_all(mut a)
+    assert page_len(a, 301) == 100 && a.list.anchor.row == 50
+    settled(mut w, mut a, mut sh)
+    let .Some(first) = w.rect_of(list.index(50)) else { assert false; return }
+    assert std.f32.abs(first.y - area.y) < 1.5
+    a.on(.ToNewest)
+    settled(mut w, mut a, mut sh)
+    assert w.rect_of(list.index(99)).is_some()
+}
+
+test "the token is nowhere in the login's drawing" {
+    let a = App.new(0, 1000)
+    a.on(.TokenTyped("mfa.muysecreto"))
+    let w = ui.Scene.open<Msg>(256, 1100.0, 700.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a, mut v) })
+    let shown = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert shown.contains("Iniciar") && !shown.contains("secreto")
+}

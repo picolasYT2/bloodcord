@@ -1,0 +1,320 @@
+/// Draws the window from the state.
+namespace app
+
+/// Discord's dark colours.
+priv const RAIL: u32 = 0x1E1F22
+priv const PANEL: u32 = 0x2B2D31
+priv const CHAT: u32 = 0x313338
+priv const FIELD: u32 = 0x383A40
+priv const RAISED: u32 = 0x404249
+priv const INK: u32 = 0xDBDEE1
+priv const BRIGHT: u32 = 0xF2F3F5
+priv const MUTED: u32 = 0x949BA4
+priv const BLURPLE: u32 = 0x5865F2
+priv const RED: u32 = 0xDA373C
+priv const PEOPLE: [u32; 6] = [0x5865F2, 0x3BA55C, 0xC27C0E, 0xEB459E, 0x9B59B6, 0x1F8B9C]
+
+priv fn paint(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn ink(size: f32, face: u8, rgb: u32) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(paint(rgb)) }
+}
+
+priv fn filled(rgb: u32) -> ui.Style { ui.Style { bg: .Some(paint(rgb)) } }
+
+priv fn action(rgb: u32, over: u32) -> ui.Style {
+    ui.Style {
+        bg: .Some(paint(rgb)), hover_bg: .Some(paint(over)), radius: 6.0, pad: ui.Insets.xy(16.0, 9.0)
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(paint(0xFFFFFF))
+    }
+}
+
+/// A small, quiet button.
+priv fn small_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(12.5, ui.FACE_MEDIUM), ..action(RAISED, 0x4E5058) })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// Where the message list is, for [[App.settle]].
+pub fn messages_id() -> ui.Id { ui.key("root").child("body").child("chat").child("history").child("messages") }
+
+/// Where messages are written.
+pub fn composer_id() -> ui.Id { ui.key("root").child("body").child("chat").child("composer").child("draft") }
+
+/// Draws the whole window.
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    match a.screen {
+        .Login => draw_login(a, mut v)
+        .Main => draw_main(a, mut v)
+    }
+}
+
+priv fn draw_login(a: App, mut v: ui.View<Msg>) {
+    let root = v.style(filled(RAIL))
+    let card = v.style(ui.Style { bg: .Some(paint(CHAT)), radius: 10.0, pad: ui.Insets.all(28.0) })
+    let title = v.style(ink(24.0, ui.FACE_SEMIBOLD, BRIGHT))
+    let text = v.style(ink(13.5, ui.FACE_REGULAR, INK))
+    let muted = v.style(ink(12.5, ui.FACE_REGULAR, MUTED))
+    let warn = v.style(ink(13.0, ui.FACE_MEDIUM, 0xF0B232))
+    let bad = v.style(ink(13.0, ui.FACE_MEDIUM, 0xFA777C))
+    let field = v.style(ui.Style { bg: .Some(paint(RAIL)), radius: 6.0, pad: ui.Insets.xy(12.0, 8.0), color: .Some(paint(INK)) })
+    let main = v.style(action(BLURPLE, 0x4752C4))
+    let plain = v.style(action(RAISED, 0x4E5058))
+    v.col("root", ui.Box { h: .Fill, align: .Center, justify: .Center, style: root }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(480.0), gap: 14.0, style: card }) { mut v =>
+            v.text("title", "BloodCord", title)
+            v.text_box("what", "Cliente no oficial de Discord. Prueba el modo demo sin cuenta, o entra con el token de tu cuenta.", .Fill, .Hug, text)
+            v.text_box("risk", "Usar un cliente no oficial va contra las normas de Discord y pueden suspender tu cuenta. El cifrado de Blood no está auditado.", .Fill, .Hug, warn)
+            // The field stays empty: what is typed goes to the state and is never drawn.
+            let spec = ui.FieldSpec { style: field, h: .Fixed(38.0) }
+            v.field("token", "Escribe o pega aquí tu token", "", spec, { move t => Msg.TokenTyped(t) })
+            v.on_key(.Enter, ui.Mods {}, .LogIn)
+            v.row("typed", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                let said = if a.secret.is_empty() { "Todavía no hay token" } else { "Token recibido: ${a.secret.len()} caracteres ocultos" }
+                v.text("count", said, muted)
+                if !a.secret.is_empty() { small_button(mut v, "clear", "Borrar", .TokenCleared) }
+            }
+            ui.kit.switch(mut v, "remember", "Recordar en este equipo", a.remember, .RememberFlipped, .Dark)
+            if !a.login_error.is_empty() { v.text_box("error", a.login_error, .Fill, .Hug, bad) }
+            v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+                v.button_styled("login", "Iniciar sesión", main, .LogIn)
+                v.button_styled("demo", "Probar el modo demo", plain, .TryDemo)
+            }
+        }
+    }
+}
+
+priv fn draw_main(a: App, mut v: ui.View<Msg>) {
+    let root = v.style(filled(CHAT))
+    let words = if a.demo { "Modo demo: todo es inventado y nada sale de este equipo" } else { link_words(a.link) }
+    let bar = v.style(ui.Style {
+        bg: .Some(paint(if a.demo { BLURPLE } else { 0x9A5F08 })), pad: ui.Insets.xy(12.0, 5.0)
+    })
+    let bar_text = v.style(ink(12.5, ui.FACE_MEDIUM, 0xFFFFFF))
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if !words.is_empty() {
+            v.row("link", ui.Box { style: bar }) { mut v => v.text_box("words", words, .Fill, .Hug, bar_text) }
+        }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            draw_rail(a, mut v)
+            draw_side(a, mut v)
+            draw_chat(a, mut v)
+        }
+    }
+}
+
+priv fn draw_rail(a: App, mut v: ui.View<Msg>) {
+    let rail = v.style(ui.Style { bg: .Some(paint(RAIL)), pad: ui.Insets.xy(10.0, 10.0) })
+    v.scroll("rail", ui.Box { w: .Fixed(68.0), h: .Fill, gap: 8.0, align: .Center, style: rail }) { mut v =>
+        rail_button(mut v, 0, "MD", a.guild == 0, a.dms_unread())
+        for g in a.guilds { rail_button(mut v, g.id, initials(g.name), a.guild == g.id, a.guild_unread(g)) }
+    }
+}
+
+priv fn rail_button(mut v: ui.View<Msg>, id: u64, short: str, open: bool, unread: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(paint(if open { BLURPLE } else { CHAT })), hover_bg: .Some(paint(BLURPLE))
+        radius: if open { 14.0 } else { 23.0 }, border_w: if unread { 2.0 } else { 0.0 }, border: .Some(paint(BRIGHT))
+        font: ui.Font.sized(15.0, ui.FACE_MEDIUM), color: .Some(paint(BRIGHT)), text_align: .Some(.Center)
+        pad: ui.Insets.xy(0.0, 14.0)
+    })
+    v.button_box("g$id", short, .Fixed(46.0), .Fixed(46.0), st, .OpenGuild(id))
+}
+
+priv fn draw_side(a: App, mut v: ui.View<Msg>) {
+    let panel = v.style(filled(PANEL))
+    let head = v.style(ui.Style { pad: ui.Insets.xy(16.0, 14.0), ..ink(15.5, ui.FACE_SEMIBOLD, BRIGHT) })
+    let list = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) })
+    let category = v.style(ui.Style { pad: ui.Insets.xy(8.0, 9.0), ..ink(12.0, ui.FACE_SEMIBOLD, MUTED) })
+    let foot = v.style(ui.Style { bg: .Some(paint(0x232428)), pad: ui.Insets.xy(12.0, 10.0) })
+    let me = v.style(ink(13.5, ui.FACE_SEMIBOLD, BRIGHT))
+    let title = if a.open_guild() is .Some(g) { a.guilds[g].name.clone() } else { "Mensajes directos" }
+    v.col("side", ui.Box { w: .Fixed(240.0), h: .Fill, style: panel }) { mut v =>
+        v.text_box("title", title, .Fill, .Hug, head)
+        v.scroll("channels", ui.Box { h: .Fill, gap: 2.0, style: list }) { mut v =>
+            for r in a.side {
+                if r.category { v.text_box("c${r.id}", r.title, .Fill, .Hug, category) } else { side_row(a, mut v, r) }
+            }
+        }
+        v.row("me", ui.Box { align: .Center, gap: 8.0, style: foot }) { mut v =>
+            v.text_box("name", a.me.shown(), .Fill, .Hug, me)
+            small_button(mut v, "leave", if a.demo { "Salir de la demo" } else { "Cerrar sesión" }, .LogOut)
+        }
+    }
+}
+
+priv fn side_row(a: App, mut v: ui.View<Msg>, r: SideRow) {
+    let open = r.id == a.channel
+    let unread = a.unread.contains(r.id)
+    let rgb = if open || unread { BRIGHT } else { MUTED }
+    let st = v.style(ui.Style {
+        bg: .Some(paint(if open { RAISED } else { PANEL })), hover_bg: .Some(paint(0x35373C)), radius: 5.0
+        pad: ui.Insets.xy(10.0, 7.0), font: ui.Font.sized(14.5, if unread { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(paint(rgb)), text_align: .Some(.Left)
+    })
+    let mark = match r.kind { .Dm | .Group => "", .Voice => "♪ ", .Forum => "▤ ", _ => "# " }
+    if r.kind.has_messages() {
+        v.button_box("c${r.id}", "$mark${r.title}", .Fill, .Hug, st, .OpenChannel(r.id))
+    } else {
+        // Voice and forums aren't here yet: they are listed, and don't open.
+        v.text_box("c${r.id}", "$mark${r.title}", .Fill, .Hug, st)
+    }
+}
+
+priv fn draw_chat(a: App, mut v: ui.View<Msg>) {
+    let head = v.style(ui.Style { pad: ui.Insets.xy(16.0, 13.0) })
+    let name = v.style(ink(15.5, ui.FACE_SEMIBOLD, BRIGHT))
+    let muted = v.style(ink(13.0, ui.FACE_REGULAR, MUTED))
+    let line = v.style(filled(0x26272B))
+    let note = v.style(ui.Style { bg: .Some(paint(RED)), pad: ui.Insets.xy(14.0, 7.0) })
+    let note_text = v.style(ink(13.0, ui.FACE_MEDIUM, 0xFFFFFF))
+    v.col("chat", ui.Box { h: .Fill }) { mut v =>
+        let open = a.find_channel(a.channel)
+        v.row("head", ui.Box { gap: 12.0, align: .Center, style: head }) { mut v =>
+            if open is .Some(c) {
+                let mark = if c.guild_id == 0 { "" } else { "# " }
+                v.text("name", "$mark${c.shown()}", name)
+                if !c.topic.is_empty() { v.text_box("topic", first_line(c.topic), .Fill, .Hug, muted) }
+            } else {
+                v.text("name", "Elige un canal", name)
+            }
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+        if !a.note.is_empty() {
+            v.row("note", ui.Box { gap: 10.0, align: .Center, style: note }) { mut v =>
+                v.text_box("text", a.note, .Fill, .Hug, note_text)
+                small_button(mut v, "ok", "Vale", .DismissNote)
+            }
+        }
+        draw_history(a, mut v)
+        if open.is_some() { draw_composer(a, mut v) }
+    }
+}
+
+priv fn first_line(s: str) -> str {
+    let end = std.bytes.find_byte(s, 0, s.len(), '\n')
+    s[0..end].clone()
+}
+
+priv fn draw_history(a: App, mut v: ui.View<Msg>) {
+    let muted = v.style(ink(14.0, ui.FACE_REGULAR, MUTED))
+    let clip = v.style(ui.Style { clip_children: true })
+    let jump = v.style(ui.Style { bg: .Some(paint(BLURPLE)), pad: ui.Insets.xy(14.0, 6.0), font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(paint(0xFFFFFF)) })
+    v.col("history", ui.Box { h: .Fill, style: clip }) { mut v =>
+        let .Some(p) = a.pages.get_view(a.channel) else { return }
+        if !p.error.is_empty() || a.list.len() == 0 {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+                let words = if !p.error.is_empty() { p.error.clone() } else if p.loading { "Cargando mensajes…" } else { "Aún no hay mensajes aquí." }
+                v.text("words", words, muted)
+                if !p.error.is_empty() { small_button(mut v, "again", "Reintentar", .Reload) }
+            }
+            return
+        }
+        let at = a.list.shown()
+        v.list("messages", ui.Box { h: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                if i < p.messages.len() { draw_message(a, mut v, p.messages, i) } else { draw_outgoing(a, mut v, i, i - p.messages.len()) }
+            }
+        }
+        if !a.stick { v.button_box("newest", "Ir a lo más reciente ↓", .Fill, .Hug, jump, .ToNewest) }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel), { move e => match e.kind {
+        .Wheel { dy, .. } => ui.Reply.Send(Msg.Scrolled(dy))
+        _ => ui.Reply<Msg>.Pass
+    } })
+}
+
+priv fn draw_message(a: App, mut v: ui.View<Msg>, all: Vec<discord.Message>, i: u64) {
+    let m = all[i]
+    let system = system_words(m)
+    let day = day_text(m.timestamp, a.zone)
+    let new_day = i == 0 || day_text(all[i - 1].timestamp, a.zone) != day
+    let together = i > 0 && !new_day && system.is_empty() && goes_together(all[i - 1], m)
+    let row = v.style(ui.Style { hover_bg: .Some(paint(0x2E3035)), pad: ui.Insets { left: 16.0, top: if together { 2.0 } else { 9.0 }, right: 24.0, bottom: 2.0, specified: true } })
+    let body = v.style(ink(14.5, ui.FACE_REGULAR, INK))
+    let small = v.style(ink(12.0, ui.FACE_REGULAR, MUTED))
+    let day_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 8.0), text_align: .Some(.Center), ..ink(12.0, ui.FACE_SEMIBOLD, MUTED) })
+    v.col_ix(i, ui.Box {}) { mut v =>
+        if new_day { v.text_box("day", day, .Fill, .Hug, day_st) }
+        v.row("row", ui.Box { gap: 14.0, style: row }) { mut v =>
+            if together || !system.is_empty() {
+                v.rect("gap", ui.Box { w: .Fixed(38.0), h: .Fixed(1.0) })
+            } else {
+                let rgb = PEOPLE[m.author.id % 6]
+                ui.kit.avatar_initials(mut v, "face", initials(m.author.shown()), 38.0, paint(rgb), paint(0xFFFFFF), .Circle)
+            }
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                if !system.is_empty() { v.text_box("system", system, .Fill, .Hug, small); return }
+                if m.reply is .Some(r) {
+                    let said = if r.content.is_empty() { "un mensaje" } else { first_line(r.content) }
+                    v.text_box("reply", "↱ ${r.author}: $said", .Fill, .Hug, small)
+                }
+                if !together { message_head(mut v, m, clock_text(m.timestamp, a.zone)) }
+                let shown = plain_text(m, { id => a.channel_name(id) })
+                let text = if m.edited { "$shown (editado)" } else { shown }
+                if !text.is_empty() { v.text_box("text", text, .Fill, .Hug, body) }
+                for k in 0..m.attachments.len() {
+                    v.text_box("file$k", "Archivo: ${m.attachments[k].name} (${size_text(m.attachments[k].size)})", .Fill, .Hug, small)
+                }
+                if m.embeds > 0 && m.content.is_empty() { v.text("embed", "[Contenido incrustado]", small) }
+            }
+        }
+    }
+}
+
+priv fn message_head(mut v: ui.View<Msg>, m: discord.Message, time: str) {
+    let name = v.style(ink(14.5, ui.FACE_SEMIBOLD, BRIGHT))
+    let small = v.style(ink(12.0, ui.FACE_REGULAR, MUTED))
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("name", m.author.shown(), name)
+        if m.author.bot { v.text("bot", "BOT", small) }
+        v.text("time", time, small)
+    }
+}
+
+/// The name of a channel, for a mention of it; "" if it isn't known.
+pub fn App.channel_name(a: App, id: u64) -> str {
+    if a.find_channel(id) is .Some(c) { c.shown() } else { "" }
+}
+
+/// Row `i`: message number `n` of those on their way in the open channel.
+priv fn draw_outgoing(a: App, mut v: ui.View<Msg>, i: u64, n: u64) {
+    let seen: u64 = 0
+    for o in a.sending {
+        if o.channel != a.channel { continue }
+        if seen < n { seen += 1; continue }
+        let failed = !o.error.is_empty()
+        let row = v.style(ui.Style { pad: ui.Insets { left: 68.0, top: 9.0, right: 24.0, bottom: 2.0, specified: true } })
+        let body = v.style(ink(14.5, ui.FACE_REGULAR, if failed { 0xFA777C } else { MUTED }))
+        let small = v.style(ink(12.0, ui.FACE_REGULAR, MUTED))
+        v.col_ix(i, ui.Box { gap: 4.0, style: row }) { mut v =>
+            v.text_box("text", o.content, .Fill, .Hug, body)
+            if failed {
+                v.text_box("why", "No se envió: ${o.error}", .Fill, .Hug, small)
+                v.row("again", ui.Box { gap: 8.0 }) { mut v =>
+                    small_button(mut v, "retry", "Reintentar", .Retry(o.nonce.clone()))
+                    small_button(mut v, "drop", "Descartar", .Discard(o.nonce.clone()))
+                }
+            } else {
+                v.text("why", "Enviando…", small)
+            }
+        }
+        return
+    }
+}
+
+priv fn draw_composer(a: App, mut v: ui.View<Msg>) {
+    let area = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 18.0, specified: true } })
+    let field = v.style(ui.Style { bg: .Some(paint(FIELD)), radius: 8.0, pad: ui.Insets.xy(14.0, 11.0), color: .Some(paint(INK)), font: ui.Font.sized(14.5, ui.FACE_REGULAR) })
+    let send = v.style(action(BLURPLE, 0x4752C4))
+    let muted = v.style(ui.Style { bg: .Some(paint(FIELD)), radius: 8.0, pad: ui.Insets.xy(14.0, 13.0), ..ink(14.0, ui.FACE_REGULAR, MUTED) })
+    v.row("composer", ui.Box { gap: 10.0, align: .Center, style: area }) { mut v =>
+        if !a.can_write() {
+            v.text_box("closed", "No tienes permiso para escribir en este canal.", .Fill, .Hug, muted)
+            return
+        }
+        v.field("draft", "Escribe un mensaje", a.draft, ui.FieldSpec { style: field, h: .Fixed(44.0) }, { move t => Msg.Drafted(t) })
+        v.on_key(.Enter, ui.Mods {}, .SendDraft)
+        v.button_styled("send", "Enviar", send, .SendDraft)
+    }
+}

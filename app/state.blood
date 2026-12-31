@@ -1,0 +1,519 @@
+/// What the window knows and how it changes: from Discord's updates and from what you do.
+/// Nothing here touches the network, the screen or the clock; what has to be done outside is
+/// left in `App.fx`.
+namespace app
+
+@derive(Eq, Show, Copy)
+pub enum Screen { Login, Main }
+
+/// A click, a key or a change of text.
+@derive(Eq)
+pub enum Msg {
+    /// Text typed or pasted into the token field.
+    TokenTyped(str),
+    TokenCleared,
+    RememberFlipped,
+    LogIn,
+    TryDemo,
+    LogOut,
+    /// A server, or 0 for direct messages.
+    OpenGuild(u64),
+    OpenChannel(u64),
+    Drafted(str),
+    SendDraft,
+    /// Give up on a message that couldn't be sent.
+    Discard(str),
+    Retry(str),
+    /// The wheel moved over the messages, in points.
+    Scrolled(f32),
+    ToNewest,
+    Reload,
+    DismissNote,
+    Quit,
+}
+
+/// Something to be done outside the state.
+@derive(Eq)
+pub enum Fx {
+    /// `remember`: keep the token for next time, or drop the one kept; `.None` leaves it be.
+    LogIn { token: str, remember: Option<bool> },
+    /// Close the session here; `forget` the stored token too.
+    LogOut { forget: bool },
+    Watch(u64),
+    Do(discord.Job),
+    FocusComposer,
+    Quit,
+}
+
+/// The messages of a channel that are here.
+pub struct Page {
+    pub messages: Vec<discord.Message> = []
+    /// Older ones may exist.
+    pub more: bool = true
+    pub loading: bool = false
+    pub loaded: bool = false
+    pub error: str = ""
+}
+
+/// A message on its way out.
+@derive(Eq)
+pub struct Outgoing {
+    pub channel: u64
+    pub nonce: str
+    pub content: str
+    /// Why it couldn't be sent; "" while it is on its way.
+    pub error: str = ""
+}
+
+/// A row of the channel list.
+@derive(Eq)
+pub struct SideRow {
+    pub id: u64
+    pub title: str
+    pub category: bool = false
+    pub kind: discord.ChannelKind = .Text
+}
+
+/// How the connection is doing, in words; "" when all is well.
+pub fn link_words(link: discord.Link) -> str {
+    match link {
+        .Up => ""
+        .Connecting => "Conectando con Discord…"
+        .Down { reason, wait_ms } => {
+            if wait_ms < 1500 { "Reconectando: $reason" } else { "Sin conexión: $reason. Reintento en ${wait_ms / 1000} s" }
+        }
+        .BadLogin => "La sesión no es válida"
+        .Refused(why) => why.clone()
+    }
+}
+
+/// Rows a message list has room for.
+priv const MAX_ROWS: u64 = 100_000
+/// How near the top, in points, older messages are asked for.
+priv const NEAR_TOP: f32 = 400.0
+
+pub struct App {
+    pub screen: Screen = .Login
+    pub demo: bool = false
+    pub me: discord.User = discord.User {}
+    pub guilds: Vec<discord.Guild> = []
+    pub dms: Vec<discord.Channel> = []
+    /// The open server; 0 for direct messages.
+    pub guild: u64 = 0
+    /// The open channel; 0 for none.
+    pub channel: u64 = 0
+    /// The channel last open in each server.
+    pub last_open: Map<u64, u64> = Map.new()
+    pub side: Vec<SideRow> = []
+    pub pages: Map<u64, Page> = Map.new()
+    pub unread: Set<u64> = Set.new()
+    pub sending: Vec<Outgoing> = []
+    pub draft: str = ""
+    pub link: discord.Link = .Connecting
+    /// Something to tell, shown until dismissed.
+    pub note: str = ""
+    /// The token being typed. It is never drawn, logged or shown.
+    pub secret: str = ""
+    pub remember: bool = true
+    pub login_error: str = ""
+    pub list: ui.VList
+    /// Whether the newest message is kept in view.
+    pub stick: bool = true
+    /// Seconds east of UTC.
+    pub zone: i64 = 0
+    /// Makes nonces: the time the program started, then one more for each message.
+    pub nonce: u64 = 1
+    pub fx: Vec<Fx> = []
+}
+
+pub fn App.new(zone: i64, nonce: u64) -> App {
+    App { list: ui.VList.from(1, 0, [], [], 0.0, 0.0), zone, nonce }
+}
+
+/// The open server, unless direct messages are.
+pub fn App.open_guild(a: App) -> Option<u64> { a.guilds.find_index { g => g.id == a.guild } }
+
+/// The channel with this ID, wherever it is.
+pub fn App.find_channel(a: App, id: u64) -> Option<discord.Channel> {
+    if a.dms.find_index({ c => c.id == id }) is .Some(i) { return .Some(a.dms[i].clone()) }
+    for g in a.guilds {
+        if g.channels.find_index({ c => c.id == id }) is .Some(i) { return .Some(g.channels[i].clone()) }
+    }
+    .None
+}
+
+/// Whether you may write in the open channel.
+pub fn App.can_write(a: App) -> bool {
+    if a.channel == 0 { return false }
+    let .Some(g) = a.open_guild() else { return true }
+    let guild = a.guilds[g]
+    let .Some(c) = guild.channels.find_index({ c => c.id == a.channel }) else { return false }
+    guild.can_send(guild.channels[c], a.me.id)
+}
+
+/// Whether anything unread waits in server `g`.
+pub fn App.guild_unread(a: App, g: discord.Guild) -> bool {
+    for c in g.channels { if a.unread.contains(c.id) { return true } }
+    false
+}
+
+/// Whether anything unread waits in direct messages.
+pub fn App.dms_unread(a: App) -> bool {
+    for c in a.dms { if a.unread.contains(c.id) { return true } }
+    false
+}
+
+/// The channels of `g` you can see, in Discord's order: those outside any category, then each
+/// category with its own; voice channels after the others.
+pub fn side_rows(g: discord.Guild, me: u64) -> Vec<SideRow> {
+    let seen: Vec<discord.Channel> = [c.clone() for c in g.channels if g.can_see(c, me) && shown_in_side(c.kind)]
+    seen.sort_by { x, y => side_order(x).cmp(side_order(y)) }
+    let rows = rows_under(seen, 0)
+    for cat in seen {
+        if !(cat.kind is .Category) { continue }
+        let inside = rows_under(seen, cat.id)
+        if inside.is_empty() { continue }
+        rows.push(SideRow { id: cat.id, title: cat.name.clone(), category: true, kind: .Category })
+        for r in move inside { rows.push(move r) }
+    }
+    rows
+}
+
+priv fn shown_in_side(k: discord.ChannelKind) -> bool {
+    k is .Text | .News | .Voice | .Category | .Forum
+}
+
+priv fn side_order(c: discord.Channel) -> (bool, i64, u64) { (c.kind is .Voice, c.position, c.id) }
+
+priv fn rows_under(channels: Vec<discord.Channel>, parent: u64) -> Vec<SideRow> {
+    [SideRow { id: c.id, title: c.name.clone(), kind: c.kind } for c in channels
+        if c.parent_id == parent && !(c.kind is .Category)]
+}
+
+priv fn App.refresh_side(mut a: App) {
+    if a.open_guild() is .Some(g) {
+        a.side = side_rows(a.guilds[g], a.me.id)
+    } else {
+        a.dms.sort_by { x, y => y.last_message_id.cmp(x.last_message_id) }
+        a.side = [SideRow { id: c.id, title: c.shown(), kind: c.kind } for c in a.dms]
+    }
+}
+
+/// Messages of `channel` still on their way or refused.
+priv fn App.sending_in(a: App, channel: u64) -> u64 {
+    let n: u64 = 0
+    for o in a.sending { if o.channel == channel { n += 1 } }
+    n
+}
+
+/// A first guess at a row's height; the list measures the rows it shows.
+priv fn guess_height(m: discord.Message) -> f32 {
+    let lines: u64 = 1 + m.content.len() / 90
+    for b in std.bytes.of_str(m.content) { if b == '\n' { lines += 1 } }
+    let extra: u64 = m.attachments.len() + if m.reply.is_some() { 1 } else { 0 }
+    26.0 + (lines + extra).to_f32() * 20.0
+}
+
+/// Makes the list's rows match the open channel's messages. `added_above` rows came in before
+/// those there; what is on screen stays where it is.
+priv fn App.rebuild_list(mut a: App, added_above: u64) {
+    let heights: Vec<i64> = []
+    if a.pages.get_view(a.channel) is .Some(p) {
+        for m in p.messages { heights.push(ui.engine.units(guess_height(m))) }
+    }
+    for _i in 0..a.sending_in(a.channel) { heights.push(ui.engine.units(46.0)) }
+    let n = heights.len()
+    let heads: Vec<bool> = Vec.filled(n, false)
+    let old = a.list.anchor
+    let view = ui.engine.points(a.list.view)
+    a.list = ui.VList.from(std.num.min(n + 8, MAX_ROWS), 0, heights, heads, view, 200.0)
+    if a.stick || n == 0 {
+        let _ = a.list.scroll_to(std.i64.MAX)
+    } else {
+        a.list.anchor = ui.Anchor { row: std.num.min(old.row + added_above, n - 1), within: old.within }
+    }
+}
+
+/// Takes the sizes the last frame gave the list, which fills `height` points. True when another
+/// frame is needed.
+pub fn App.settle(mut a: App, height: f32, decl: ui.engine.Decl, laid: ui.engine.Laid, node: u32) -> bool {
+    let view = ui.engine.units(height)
+    let changed = a.list.view != view
+    a.list.view = view
+    if a.list.measured(decl, laid, node) { changed = true }
+    if a.stick && a.list.scroll_to(std.i64.MAX) { changed = true }
+    changed
+}
+
+/// Asks for older messages when the first ones there are near.
+priv fn App.want_older(mut a: App) {
+    if ui.engine.points(a.list.offset()) > NEAR_TOP { return }
+    let before: u64 = 0
+    if a.pages.get_view(a.channel) is .Some(p) && p.loaded && !p.loading && p.more && !p.messages.is_empty() {
+        before = p.messages[0].id
+    }
+    if before == 0 { return }
+    a.change_page(a.channel) { mut p => p.loading = true }
+    a.fx.push(.Do(.Load { channel: a.channel, before }))
+}
+
+/// Changes `channel`'s page, if it is here.
+priv fn App.change_page(mut a: App, channel: u64, change: (mut Page) -> ()) {
+    if move a.pages.remove(channel) is .Some(p) {
+        change(mut p)
+        a.pages.insert(channel, move p)
+    }
+}
+
+priv fn App.open(mut a: App, channel: u64) {
+    a.channel = channel
+    a.draft = ""
+    a.stick = true
+    a.last_open.insert(a.guild, channel)
+    let _ = a.unread.remove(channel)
+    if channel != 0 {
+        let known = if a.pages.get_view(channel) is .Some(p) { p.loaded || p.loading } else { false }
+        if !known {
+            a.pages.insert(channel, Page { loading: true })
+            a.fx.push(.Do(.Load { channel, before: 0 }))
+        }
+        a.fx.push(.FocusComposer)
+    }
+    a.rebuild_list(0)
+}
+
+/// The channel to show when a server is opened: the one open last, or the first one with
+/// messages.
+priv fn App.first_channel(a: App) -> u64 {
+    if a.last_open.get_cloned(a.guild) is .Some(c) && a.side.find_index({ r => r.id == c }).is_some() { return c }
+    for r in a.side { if r.kind.has_messages() { return r.id } }
+    0
+}
+
+/// Forgets everything of the account and goes back to the login.
+priv fn App.leave(mut a: App, why: str) {
+    std.text.zeroize(mut a.secret)
+    let fresh = App.new(a.zone, a.nonce)
+    fresh.login_error = why.clone()
+    fresh.remember = a.remember
+    fresh.list.view = a.list.view
+    fresh.fx = std.mem.take(mut a.fx)
+    a = move fresh
+}
+
+/// Does what you asked.
+pub fn App.on(mut a: App, move msg: Msg) {
+    match move msg {
+        .TokenTyped(t) => {
+            // (A paste often brings quotes, spaces or a line break along.)
+            for b in std.bytes.of_str(t) {
+                if b > ' ' && b < 127 && b != '"' && b != '\'' && a.secret.len() < 200 { a.secret.push_byte(b) }
+            }
+            std.text.zeroize(mut t)
+            a.login_error = ""
+        }
+        .TokenCleared => { std.text.zeroize(mut a.secret); a.secret = "" }
+        .RememberFlipped => a.remember = !a.remember
+        .LogIn => {
+            if a.secret.is_empty() { a.login_error = "Pega primero tu token."; return }
+            let token = std.mem.take(mut a.secret)
+            a.start(false)
+            a.fx.push(.LogIn { token, remember: .Some(a.remember) })
+        }
+        .TryDemo => { a.start(true); a.apply(demo_ready()) }
+        .LogOut => {
+            let forget = !a.demo
+            a.leave("")
+            a.fx.push(.LogOut { forget })
+        }
+        .OpenGuild(id) => {
+            if a.guild == id { return }
+            a.guild = id
+            a.refresh_side()
+            if id != 0 { a.fx.push(.Watch(id)) }
+            let c = a.first_channel()
+            a.open(c)
+        }
+        .OpenChannel(id) => if id != a.channel { a.open(id) }
+        .Drafted(t) => a.draft = t
+        .SendDraft => a.send_draft()
+        .Discard(nonce) => { a.sending.retain { o => o.nonce != nonce }; a.rebuild_list(0) }
+        .Retry(nonce) => {
+            // (The same nonce: if the first try did arrive, Discord drops the second.)
+            let .Some(i) = a.sending.find_index({ o => o.nonce == nonce }) else { return }
+            if a.sending[i].error.is_empty() { return }
+            a.sending[i].error = ""
+            let o = a.sending[i].clone()
+            a.fx.push(.Do(.Send { channel: o.channel, content: o.content, nonce: o.nonce }))
+        }
+        .Scrolled(dy) => {
+            let _ = a.list.scroll_by(dy)
+            a.stick = a.list.offset() >= bottom_of(a.list)
+            a.want_older()
+        }
+        .ToNewest => { a.stick = true; let _ = a.list.scroll_to(std.i64.MAX) }
+        .Reload => {
+            let channel = a.channel
+            a.pages.insert(channel, Page { loading: true })
+            a.fx.push(.Do(.Load { channel, before: 0 }))
+            a.rebuild_list(0)
+        }
+        .DismissNote => a.note = ""
+        .Quit => a.fx.push(.Quit)
+    }
+}
+
+/// The offset that shows the last row whole, within a point.
+priv fn bottom_of(l: ui.VList) -> i64 { l.rows.total() - l.view - ui.engine.units(1.0) }
+
+/// Opens the main screen, empty until READY.
+pub fn App.start(mut a: App, demo: bool) {
+    a.screen = .Main
+    a.demo = demo
+    a.login_error = ""
+    a.link = if demo { .Up } else { .Connecting }
+}
+
+priv fn App.send_draft(mut a: App) {
+    let text = a.draft.trim()
+    if text.is_empty() || !a.can_write() { return }
+    let length: u64 = 0
+    for _c in text.chars() { length += 1 }
+    if length > discord.MESSAGE_LIMIT {
+        a.note = "El mensaje tiene $length caracteres y el máximo es ${discord.MESSAGE_LIMIT}."
+        return
+    }
+    a.nonce += 1
+    let nonce = "${a.nonce}"
+    let channel = a.channel
+    a.draft = ""
+    a.stick = true
+    a.sending.push(Outgoing { channel, nonce: nonce.clone(), content: text.clone() })
+    a.fx.push(.Do(.Send { channel, content: text, nonce }))
+    a.rebuild_list(0)
+}
+
+/// Puts `m` among its channel's messages, once, in order; whatever was on its way as `m` is.
+priv fn App.arrived(mut a: App, move m: discord.Message) {
+    let channel = m.channel_id
+    if !m.nonce.is_empty() && m.author.id == a.me.id { a.sending.retain { o => o.nonce != m.nonce } }
+    if a.dms.find_index({ c => c.id == channel }) is .Some(i) {
+        a.dms[i].last_message_id = std.num.max(a.dms[i].last_message_id, m.id)
+        if a.guild == 0 { a.refresh_side() }
+    }
+    if channel != a.channel && m.author.id != a.me.id { let _ = a.unread.insert(channel) }
+    a.change_page(channel) { mut p =>
+        if p.loaded {
+            let at = p.messages.len()
+            while at > 0 && p.messages[at - 1].id >= m.id { at -= 1 }
+            let known = at < p.messages.len() && p.messages[at].id == m.id
+            if known { p.messages[at] = m.clone() } else { p.messages.insert(at, m.clone()) ?? () }
+        }
+    }
+    if channel == a.channel { a.rebuild_list(0) }
+}
+
+/// Takes one of Discord's updates.
+pub fn App.apply(mut a: App, move u: discord.Update) {
+    // (What was on its way when you left is for no one.)
+    if a.screen is .Login { return }
+    match move u {
+        .Link(link) => match link {
+            .BadLogin => { a.leave("Discord no aceptó el token. Comprueba que sea el correcto."); a.fx.push(.LogOut { forget: true }) }
+            .Refused(why) => { a.leave(why); a.fx.push(.LogOut { forget: false }) }
+            _ => a.link = link.clone()
+        }
+        .LoggedOut => { a.leave("Discord cerró la sesión. Inicia sesión de nuevo."); a.fx.push(.LogOut { forget: true }) }
+        .Ready(r) => {
+            let discord.Ready { user, guilds, dms } = move r
+            a.me = move user
+            a.guilds = move guilds
+            a.dms = move dms
+            if a.open_guild().is_none() { a.guild = 0 }
+            a.refresh_side()
+            // Messages may have been missed: what is there is read again.
+            a.pages = Map.new()
+            let c = if a.find_channel(a.channel).is_some() { a.channel } else { a.first_channel() }
+            a.reopen(c)
+        }
+        .GuildSet(g) => {
+            let id = g.id
+            if a.guilds.find_index({ x => x.id == id }) is .Some(i) { a.guilds[i] = move g } else { a.guilds.push(move g) }
+            if id == a.guild { a.refresh_side() }
+        }
+        .GuildGone(id) => {
+            a.guilds.retain { g => g.id != id }
+            if a.guild == id { a.guild = 0; a.refresh_side(); let c = a.first_channel(); a.open(c) }
+        }
+        .ChannelSet(c) => a.channel_set(move c)
+        .ChannelGone(id) => {
+            a.dms.retain { c => c.id != id }
+            for g in mut a.guilds { g.channels.retain { c => c.id != id } }
+            a.refresh_side()
+            if a.channel == id { let next = a.first_channel(); a.open(next) }
+        }
+        .MessageNew(m) => a.arrived(move m)
+        .Sent { nonce, message } => { a.sending.retain { o => o.nonce != nonce }; a.arrived(move message) }
+        .SendFailed { nonce, why, .. } => {
+            for o in mut a.sending { if o.nonce == nonce { o.error = why.clone() } }
+        }
+        .MessageEdited { channel, id, content } => {
+            a.change_page(channel) { mut p =>
+                for m in mut p.messages { if m.id == id { m.content = content.clone(); m.edited = true } }
+            }
+        }
+        .MessageGone { channel, id } => {
+            a.change_page(channel) { mut p => p.messages.retain { m => m.id != id } }
+            if channel == a.channel { a.rebuild_list(0) }
+        }
+        .Page { channel, older, messages } => a.page_came(channel, older, move messages)
+        .PageFailed { channel, why } => {
+            let there = if a.pages.get_view(channel) is .Some(p) { p.loaded } else { false }
+            a.change_page(channel) { mut p =>
+                p.loading = false
+                if !there { p.error = why.clone() }
+            }
+            if there { a.note = why }
+        }
+    }
+}
+
+/// Reads channel `c` again without losing what is being written.
+priv fn App.reopen(mut a: App, c: u64) {
+    let draft = std.mem.take(mut a.draft)
+    let same = c == a.channel
+    a.open(c)
+    if same { a.draft = draft }
+}
+
+priv fn App.channel_set(mut a: App, move c: discord.Channel) {
+    let id = c.id
+    if c.guild_id == 0 {
+        if !(c.kind is .Dm | .Group) { return }
+        if a.dms.find_index({ x => x.id == id }) is .Some(i) { a.dms[i] = move c } else { a.dms.push(move c) }
+    } else {
+        let .Some(g) = a.guilds.find_index({ g => g.id == c.guild_id }) else { return }
+        let there = a.guilds[g].channels.find_index { x => x.id == id }
+        if there is .Some(i) { a.guilds[g].channels[i] = move c } else { a.guilds[g].channels.push(move c) }
+    }
+    a.refresh_side()
+}
+
+priv fn App.page_came(mut a: App, channel: u64, older: bool, move messages: Vec<discord.Message>) {
+    if !a.pages.contains(channel) { return }
+    let count = messages.len()
+    a.change_page(channel) { mut p =>
+        p.loading = false
+        p.error = ""
+        p.more = count >= discord.PAGE
+        if older {
+            let all = messages.clone()
+            for m in move std.mem.take(mut p.messages) { all.push(move m) }
+            p.messages = move all
+        } else {
+            p.loaded = true
+            p.messages = messages.clone()
+        }
+    }
+    if channel == a.channel { a.rebuild_list(if older { count } else { 0 }) }
+}

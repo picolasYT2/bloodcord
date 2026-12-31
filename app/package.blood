@@ -4,7 +4,12 @@ Package {
     version: "0.1.0"
     entry: "app.main"
     deps: [
+        Dep { name: "discord", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "vault", allow_ffi: true }
     ]
     windows: Windows {
         product: "BloodCord"

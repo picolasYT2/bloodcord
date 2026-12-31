@@ -1,28 +1,157 @@
-/// BloodCord's window: what it draws and how it answers clicks and keys.
+/// BloodCord's entry point: the window on this thread, and Discord on two others.
 namespace app
 
-@derive(Copy, Eq) pub enum Msg { Quit }
-@derive(Copy) pub struct State {}
+/// How often the window looks for what the network brought.
+priv const LOOK_MS: u64 = 40
 
-/// Draws the whole window from the state.
-pub fn draw(_s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
-    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: root }) { mut v =>
-        v.text("title", "BloodCord", title)
-        v.text("note", "Cliente no oficial de Discord", muted)
-        v.button("quit", "Salir", .Quit)
+/// The token's name in the system's store for secrets.
+priv const TOKEN_NAME: str = "BloodCord/token"
+
+/// Now, as Discord writes times.
+priv fn stamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+/// Channels to the workers and back.
+priv struct Wires {
+    gateway: std.sync.Channel<discord.GatewayOrder>
+    rest: std.sync.Channel<discord.RestOrder>
+    updates: std.sync.Channel<discord.Update>
+}
+
+/// Keeps the token for next time; says so when it can't.
+fn keep_token(mut a: App, token: str) needs { vault.Store } {
+    try { vault.Store.save(TOKEN_NAME, token)? } catch {
+        vault.Error.Unsupported => a.note = "Este sistema no puede guardar la sesión: habrá que pegar el token la próxima vez."
+        vault.Error.Failed => a.note = "Windows no pudo guardar la sesión: habrá que pegar el token la próxima vez."
     }
 }
 
-/// Changes the state after a message.
-pub fn on(mut _s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg { .Quit => cmds.quit() }
-    move cmds
+fn forget_token(mut a: App) needs { vault.Store } {
+    try { vault.Store.forget(TOKEN_NAME)? } catch {
+        vault.Error.Unsupported | vault.Error.Failed => a.login_error = "No se pudo borrar la sesión guardada. Bórrala en el Administrador de credenciales de Windows (BloodCord/token)."
+    }
+}
+
+/// Logs in with the token kept last time, if there is one.
+fn resume_login(mut a: App) needs { vault.Store } {
+    try {
+        if vault.Store.load(TOKEN_NAME)? is .Some(token) {
+            a.start(false)
+            a.fx.push(.LogIn { token, remember: .None })
+        }
+    } catch {
+        vault.Error.Unsupported | vault.Error.Failed => a.login_error = "No se pudo leer la sesión guardada."
+    }
+}
+
+/// Does what the state asked for. True when the window is to close.
+priv fn perform(mut a: App, w: Wires) -> bool needs { std.sys.Clock, vault.Store } {
+    let quit = false
+    for fx in move std.mem.take(mut a.fx) {
+        match move fx {
+            .Do(job) => if a.demo {
+                for u in move demo_answer(job, a.nonce % 1000, stamp()) { a.apply(move u) }
+            } else {
+                let _ = w.rest.send(.Do(job))
+            }
+            .Watch(g) => if !a.demo { let _ = w.gateway.send(.Watch(g)) }
+            .LogIn { token, remember } => {
+                if remember is .Some(keep) { if keep { keep_token(mut a, token) } else { forget_token(mut a) } }
+                let _ = w.rest.send(.Login(token.clone()))
+                let _ = w.gateway.send(.Login(token))
+            }
+            .LogOut { forget } => {
+                if forget { forget_token(mut a) }
+                let _ = w.rest.send(.Logout)
+                let _ = w.gateway.send(.Logout)
+            }
+            .FocusComposer => {}
+            .Quit => quit = true
+        }
+    }
+    quit
+}
+
+/// Runs the window until it closes.
+priv fn run_window(mut a: App, w: Wires) -> u8 needs { ui.WindowHost, std.sys.Clock, vault.Store } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(LOOK_MS)
+    let opened = false
+    loop {
+        let more = r.next(
+            mut a,
+            { _a, mut sh => sh.window(ui.app.MAIN, "BloodCord", 1100.0, 700.0) },
+            { _id, a, mut v => draw(a, mut v) },
+            { mut a, move msg, mut cmds =>
+                a.on(move msg)
+                if a.fx.contains(Fx.FocusComposer) { cmds.focus(composer_id()) }
+                if a.fx.contains(Fx.Quit) { cmds.quit() }
+            },
+        )
+        if !opened && !r.is_open(ui.app.MAIN) { return 2 }
+        opened = true
+        if !more { return 0 }
+        let changed = !a.fx.is_empty()
+        while move w.updates.try_recv().ok() is .Some(u) {
+            // (What a login that is over left behind is for no one.)
+            if !a.demo { a.apply(move u) }
+            changed = true
+        }
+        if perform(mut a, w) { return 0 }
+        if measure(mut a, mut r) || changed { r.invalidate_all() }
+    }
+}
+
+/// Gives the message list the sizes of the last frame.
+priv fn measure(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool {
+    let .Some(slot) = r.find_slot(ui.app.MAIN) else { return false }
+    let again = false
+    let leased = r.take_slot(slot)
+    if move leased is .Some(lw) {
+        again = settle_in(mut a, lw.session.scene)
+        r.restore_slot(slot, move lw)
+    }
+    again
+}
+
+/// Whether the list has to be drawn again now that `scene` measured its rows.
+pub fn settle_in(mut a: App, scene: ui.Scene<Msg>) -> bool {
+    let id = messages_id()
+    let .Some(rect) = scene.rect_of(id) else { return false }
+    let .Some(node) = scene.slab.v.decl.find(id) else { return false }
+    a.settle(rect.h, scene.slab.v.decl, scene.slab.laid, node)
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.run("BloodCord", 1100.0, 700.0, State {}, draw, on) }
+    provide {
+        std.sys.Host, ui.WindowHost, tls.Unaudited, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks,
+        vault.Sys, vault.Store.System,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+    } {
+        let wall = std.sys.Clock.wall()
+        let zone = std.sys.Clock.zone_offset(wall) ?? 0
+        let a = App.new(zone, std.num.max(wall.ns / 1000, 1).to_u64())
+        resume_login(mut a)
+        let w = Wires {
+            gateway: std.sync.Channel.unbounded<discord.GatewayOrder>()
+            rest: std.sync.Channel.unbounded<discord.RestOrder>()
+            updates: std.sync.Channel.unbounded<discord.Update>()
+        }
+        let code = scope {
+            let gateway = fork { discord.gateway_worker(.Discord, w.gateway, w.updates) }
+            let rest = fork { discord.rest_worker(.Discord, w.rest, w.updates) }
+            let code = run_window(mut a, w)
+            std.sync.Channel.close(w.gateway)
+            std.sync.Channel.close(w.rest)
+            // (Not waiting for a connection or an answer that is under way.)
+            gateway.cancel()
+            rest.cancel()
+            code
+        }
+        let Wires { gateway, rest, updates } = move w
+        std.sync.Channel.release(move gateway)
+        std.sync.Channel.release(move rest)
+        std.sync.Channel.release(move updates)
+        code
+    }
 }
