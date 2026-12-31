@@ -1,0 +1,178 @@
+/// Discord's REST API: where the token may go, what each request looks like, and what an
+/// answer means. From RustCord's `http.rs`.
+namespace discord
+
+/// Discord's API. The only place a token is sent over HTTP.
+priv const API_BASE: str = "https://discord.com/api/v9"
+/// This client's own name; it doesn't pass for a browser.
+priv const USER_AGENT: str = "BloodCord/0.1.0"
+/// The most text a message may hold, in characters.
+pub const MESSAGE_LIMIT: u64 = 2000
+/// Messages in a page.
+pub const PAGE: u64 = 50
+
+/// An address of the API and the token for it. Its fields are private: outside this package
+/// the only addresses are Discord's own and this computer.
+pub struct Api {
+    priv base: str
+    priv token: str
+}
+
+/// Discord's API with `token`.
+pub fn Api.discord(move token: str) -> Api { Api { base: API_BASE.clone(), token } }
+
+/// A fake API on this computer, for tests.
+pub fn Api.local(port: u16, move token: str) -> Api { Api { base: "http://127.0.0.1:$port", token } }
+
+/// Why a request failed.
+@derive(Eq, Show)
+pub enum ApiError {
+    /// The token isn't valid any more.
+    LoggedOut,
+    /// The route is held for this many more milliseconds; nothing was sent.
+    Held(u64),
+    /// Discord asks for a captcha. BloodCord doesn't answer or get around those.
+    Captcha,
+    /// Discord said no, and why.
+    Refused { status: u64, why: str },
+    /// No answer came.
+    Unreachable(str),
+}
+
+/// The words shown for `e`.
+pub fn ApiError.explain(e: ApiError) -> str {
+    match e {
+        .LoggedOut => "La sesión ya no es válida."
+        .Held(ms) => "Discord pide esperar ${ms / 1000 + 1} s."
+        .Captcha => "Discord pide un captcha. Complétalo en el cliente oficial."
+        .Refused { status, why } => if why.is_empty() { "Discord respondió con el error $status." } else { why.clone() }
+        .Unreachable(why) => "No se pudo contactar con Discord ($why)."
+    }
+}
+
+/// The path of a page of messages.
+pub fn messages_path(channel: u64, before: u64) -> str {
+    let more = if before == 0 { "" } else { "&before=$before" }
+    "/channels/$channel/messages?limit=$PAGE$more"
+}
+
+/// The body of a new message. Discord drops a second one with the same nonce.
+pub fn message_body(content: str, nonce: str) -> str {
+    let text = std.json.encode<str>(content)
+    let n = std.json.encode<str>(nonce)
+    "{\"content\":$text,\"nonce\":$n,\"tts\":false}"
+}
+
+/// One request to `path`, once: `.None` when it has to be tried again after a 429.
+priv fn Api.once(api: Api, mut limits: Limits, method: http.Method, path: str, body: Option<str>) -> Option<str>
+    needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let route = route_key("$method", path)
+    let req = http.ClientRequest.new(method, "${api.base}$path").with_max_response_bytes(16 * 1024 * 1024)
+    let ready = try {
+        req.with_header("Authorization", api.token)?.with_header("User-Agent", USER_AGENT)?
+    } catch {
+        // (Never the header's value: it is the token.)
+        _ => fail .LoggedOut
+    }
+    if body is .Some(text) { ready = ready.with_json_body(text) }
+    let resp = try { http.Client.execute(ready)? } catch {
+        http.ClientError.Request { kind, .. } => fail .Unreachable(request_fault(kind))
+        http.ClientError.Response { .. } => fail .Unreachable("respuesta ilegible")
+    }
+    let now = std.sys.Clock.now() / 1_000_000
+    let text = std.text.from_utf8_lossy(resp.body)
+    let status = resp.status.to_u64()
+    if status == 429 {
+        let (after, global) = retry_after(text, resp.header("Retry-After"))
+        limits.limited(route, after, global, now)
+        return .None
+    }
+    limits.update(route, resp.header("X-RateLimit-Remaining"), resp.header("X-RateLimit-Reset-After"), now)
+    if status >= 200 && status < 300 { return .Some(text) }
+    fail refusal(status, text)
+}
+
+priv fn request_fault(kind: http.RequestError) -> str {
+    match kind {
+        .Timeout(_) => "tardó demasiado"
+        .Dns { .. } => "no se encontró el servidor"
+        .Tls { .. } => "no se pudo verificar la conexión segura"
+        _ => "error de red"
+    }
+}
+
+/// What a 429 says: how many seconds to wait, and whether for everything.
+priv fn retry_after(text: str, header: Option<str>) -> (Option<f64>, bool) {
+    let said: Option<f64> = if header is .Some(h) { parsed_seconds(h) } else { .None }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return (said, false) }
+    let root = doc.root()
+    if root.get("retry_after") is .Some(n) && n.as_f64() is .Some(secs) { said = .Some(secs) }
+    (said, flag_at(root, "global"))
+}
+
+/// What an error answer means.
+pub fn refusal(status: u64, text: str) -> ApiError {
+    if status == 401 { return .LoggedOut }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return .Refused { status, why: "" } }
+    let root = doc.root()
+    if root.get("captcha_key").is_some() || root.get("captcha_sitekey").is_some() { return .Captcha }
+    .Refused { status, why: text_at(root, "message") }
+}
+
+/// Sends a request and returns its answer. It fails `Held` instead of waiting when its route is
+/// held. A read that gets no answer is tried twice more; a write never is, as it may have
+/// arrived.
+pub fn Api.call(api: Api, mut limits: Limits, method: http.Method, path: str, body: Option<str>) -> str
+    needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let route = route_key("$method", path)
+    let tries: u64 = if method is .Get { 3 } else { 1 }
+    loop (left: u64 = tries) {
+        let wait = limits.reserve(route, std.sys.Clock.now() / 1_000_000)
+        if wait > 0 { fail .Held(wait) }
+        let answer = try api.once(mut limits, method, path, body)
+        match move answer {
+            .Ok(.Some(text)) => return text
+            // A 429: its hold decides, on the next round.
+            .Ok(.None) => continue(left)
+            .Err(e) => {
+                if !(e is .Unreachable(_)) || left <= 1 { fail e }
+                std.sys.Clock.sleep(std.time.millis(500))
+                continue(left - 1)
+            }
+        }
+    }
+}
+
+/// Does `job` and says what came of it; fails `Held` when it has to wait.
+pub fn Api.run(api: Api, mut limits: Limits, job: Job) -> Update
+    needs { http.Client, std.sys.Clock } fails { ApiError } {
+    match job {
+        .Load { channel, before } => {
+            let text = api.call(mut limits, .Get, messages_path(channel, before), .None)?
+            let doc = try { std.json.Doc.parse(text)? } catch {
+                std.json.Bad { .. } => fail .Unreachable("respuesta ilegible")
+            }
+            // (Discord sends the newest first.)
+            let messages = messages_from(doc.root())
+            messages.reverse()
+            .Page { channel, older: before != 0, messages }
+        }
+        .Send { channel, content, nonce } => {
+            let body = message_body(content, nonce)
+            let text = api.call(mut limits, .Post, "/channels/$channel/messages", .Some(body))?
+            let doc = try { std.json.Doc.parse(text)? } catch {
+                std.json.Bad { .. } => fail .Unreachable("respuesta ilegible")
+            }
+            .Sent { nonce: nonce.clone(), message: Message.from_json(doc.root()) }
+        }
+    }
+}
+
+/// What the window is told when `job` can't be done.
+pub fn Job.failed(job: Job, e: ApiError) -> Update {
+    if e is .LoggedOut { return .LoggedOut }
+    match job {
+        .Load { channel, .. } => .PageFailed { channel, why: e.explain() }
+        .Send { channel, nonce, .. } => .SendFailed { channel, nonce: nonce.clone(), why: e.explain() }
+    }
+}

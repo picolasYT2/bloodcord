@@ -1,0 +1,299 @@
+/// The two workers that talk to Discord: one keeps the gateway connected, one makes REST
+/// requests. Each waits for a login on its channel and stops when the channel closes or its
+/// task scope is cancelled.
+namespace discord
+
+/// Where Discord is: the real one, or a fake one on this computer for tests.
+@derive(Copy, Eq, Show)
+pub enum Place { Discord, Local { gateway: u16, rest: u16 } }
+
+/// What the gateway worker is told.
+@derive(Eq)
+pub enum GatewayOrder {
+    /// Connect with this token.
+    Login(str),
+    Logout,
+    /// Send everything that happens in this server.
+    Watch(u64),
+}
+
+/// What the REST worker is told.
+@derive(Eq)
+pub enum RestOrder {
+    Login(str),
+    Logout,
+    Do(Job),
+}
+
+/// Big accounts get a READY of tens of megabytes; Blood's own limits are 1 MiB a frame and
+/// 4 MiB a message.
+priv const MAX_MESSAGE: u64 = 128 * 1024 * 1024
+/// How often a quiet connection looks for orders.
+priv const LOOK_MS: u64 = 100
+/// How long a payload may take to go out.
+priv const SEND_MS: u64 = 10_000
+
+/// How a login's run ended.
+@derive(Eq)
+priv enum After {
+    Closed,
+    Idle,
+    Login(str),
+}
+
+/// How one connection ended.
+@derive(Eq)
+priv enum Over {
+    End(End),
+    After(After),
+}
+
+priv fn clock_now() -> Now needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns / 1_000_000
+    Now { mono: std.sys.Clock.now() / 1_000_000, wall: std.num.max(wall, 0).to_u64() }
+}
+
+priv fn tell(updates: std.sync.Channel<Update>, move u: Update) {
+    // (Closed: the window is gone, and nobody listens.)
+    let _ = updates.send(move u)
+}
+
+/// Keeps the gateway connected while there is a login.
+pub fn gateway_worker(place: Place, orders: std.sync.Channel<GatewayOrder>, updates: std.sync.Channel<Update>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let next: Option<str> = .None
+    loop {
+        let token = match move next {
+            .Some(t) => t
+            .None => match try orders.recv() {
+                .Ok(.Login(t)) => t
+                .Ok(_) => { next = .None; continue }
+                .Err(_) => return
+            }
+        }
+        next = .None
+        match run_login(place, move token, orders, updates) {
+            .Closed => return
+            .Idle => {}
+            .Login(t) => next = .Some(t)
+        }
+    }
+}
+
+priv fn run_login(place: Place, move token: str, orders: std.sync.Channel<GatewayOrder>, updates: std.sync.Channel<Update>) -> After
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let s = Session.new(move token, std.sys.Clock.now())
+    let watched: u64 = 0
+    let me: u64 = 0
+    loop {
+        tell(updates, .Link(.Connecting))
+        let reason = match one_connection(place, mut s, mut watched, mut me, orders, updates) {
+            .After(a) => return a
+            .End(.AuthFailed) => { tell(updates, .Link(.BadLogin)); return .Idle }
+            .End(.Fatal(why)) => { tell(updates, .Link(.Refused(why))); return .Idle }
+            .End(.Reconnect(why)) => why
+        }
+        let wait = s.pause(clock_now())
+        tell(updates, .Link(.Down { reason, wait_ms: wait }))
+        let until = clock_now().mono + wait
+        loop {
+            let now = clock_now().mono
+            if now >= until { break }
+            match orders.recv_timeout((until - now) * 1_000_000) {
+                .Ok(.Login(t)) => return .Login(t)
+                .Ok(.Logout) => return .Idle
+                .Ok(.Watch(g)) => watched = g
+                .Err(.Timeout) => break
+                .Err(.Closed) => return .Closed
+            }
+        }
+    }
+}
+
+priv fn one_connection(
+    place: Place,
+    mut s: Session,
+    mut watched: u64,
+    mut me: u64,
+    orders: std.sync.Channel<GatewayOrder>,
+    updates: std.sync.Channel<Update>,
+) -> Over
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let local = !(place is .Discord)
+    let url = match place {
+        .Discord => s.url()
+        .Local { gateway, .. } => "ws://127.0.0.1:$gateway/?encoding=json&v=9"
+    }
+    // (The session only gives such addresses. The token goes to no other, whatever changes there.)
+    if !local && !is_discord_gateway(url) { return .End(.Fatal("dirección no oficial")) }
+    let config = http.WsDialConfig {
+        allow_insecure: local
+        allow_private_ips: local
+        connect_timeout_ms: 20_000
+        client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE }
+    }
+    let opened = try http.WsConn.connect(url, [("User-Agent", USER_AGENT)], .None, config)
+    match move opened {
+        .Err(e) => {
+            s.lost()
+            .End(.Reconnect(socket_fault(e)))
+        }
+        .Ok(conn) => {
+            s.opened(clock_now())
+            let over = try { converse(mut conn, mut s, mut watched, mut me, orders, updates)? } catch {
+                e => { s.lost(); Over.End(.Reconnect(socket_fault(e))) }
+            }
+            // Closing with 1000 ends the session at Discord: only for good. Else it can be resumed.
+            let code: u16 = if over is .After(_) { 1000 } else { 4000 }
+            conn.close(http.WsClose.Status { code, reason: "" }, 1000)
+            over
+        }
+    }
+}
+
+priv fn converse(
+    mut conn: http.WsConn,
+    mut s: Session,
+    mut watched: u64,
+    mut me: u64,
+    orders: std.sync.Channel<GatewayOrder>,
+    updates: std.sync.Channel<Update>,
+) -> Over
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    let out: Vec<str> = []
+    loop {
+        let now = clock_now()
+        // Orders first, so that leaving never waits for Discord.
+        loop {
+            match orders.try_recv() {
+                .Ok(.Login(t)) => return .After(.Login(t))
+                .Ok(.Logout) => return .After(.Idle)
+                .Ok(.Watch(g)) => {
+                    watched = g
+                    if s.is_up() { out.push(subscribe_text(g)) }
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => return .After(.Closed)
+            }
+        }
+        if s.tick(now, mut out) is .Some(end) { return .End(end) }
+        flush(mut conn, mut out)?
+        let due = std.num.min(s.next_due(), now.mono + LOOK_MS)
+        let got = try { conn.next_event(due * 1_000_000)? } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => continue
+            e => fail e
+        }
+        match move got {
+            .Some(.Message(.Text(text))) => {
+                match s.receive(text, clock_now(), mut out) {
+                    .Nothing => {}
+                    .Over(end) => return .End(end)
+                    .Event { name, data } => {
+                        if name == "READY" || name == "RESUMED" {
+                            tell(updates, .Link(.Up))
+                            if watched != 0 { out.push(subscribe_text(watched)) }
+                        }
+                        if Update.from_event(name, data, me) is .Some(u) {
+                            if u is .Ready(r) { me = r.user.id }
+                            tell(updates, move u)
+                        }
+                    }
+                }
+                flush(mut conn, mut out)?
+            }
+            .Some(.Closed(.Clean(.Status { code, .. }))) => return .End(s.closed(code.to_u64(), clock_now()))
+            .Some(.Closed(_)) | .None => { s.lost(); return .End(.Reconnect("se cortó la conexión")) }
+            .Some(_) => {}
+        }
+    }
+}
+
+/// Sends what is in `out`. Nothing goes to a connection Discord has closed: its close code is
+/// still to be read, and says whether to come back.
+priv fn flush(mut conn: http.WsConn, mut out: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    for text in out {
+        if !(conn.phase() is .Open) { break }
+        conn.send_text(text, http.read_deadline(std.sys.Clock.now(), SEND_MS))?
+    }
+    out.clear()
+}
+
+/// What went wrong with the socket, in words that never hold what was sent.
+priv fn socket_fault(e: http.WsConnError) -> str {
+    match e {
+        .Protocol(.TooLarge { .. }) => "mensaje demasiado grande"
+        .Protocol(.BadUpgrade { status, .. }) => "Discord rechazó la conexión ($status)"
+        .Protocol(_) => "respuesta no válida"
+        .Transport(.Timeout {}) => "tardó demasiado"
+        .Transport(.NoAddress { .. }) => "no se encontró el servidor"
+        .Transport(.Tls { .. }) => "no se pudo verificar la conexión segura"
+        .Transport(_) => "sin conexión"
+    }
+}
+
+/// A job, when it may go, and when it was asked for.
+priv struct Waiting {
+    job: Job
+    due: u64
+    asked: u64
+}
+
+/// Makes the requests the window asks for, one at a time. One whose route is held waits its turn
+/// while others go on.
+pub fn rest_worker(place: Place, orders: std.sync.Channel<RestOrder>, updates: std.sync.Channel<Update>)
+    needs { http.Client, std.sys.Clock } {
+    let limits = Limits.new()
+    let api: Option<Api> = .None
+    let waiting: Vec<Waiting> = []
+    loop {
+        let now = std.sys.Clock.now() / 1_000_000
+        let ready: Option<u64> = .None
+        let soonest: u64 = now + 60_000
+        for i in 0..waiting.len() {
+            if waiting[i].due <= now && ready.is_none() { ready = .Some(i) }
+            soonest = std.num.min(soonest, waiting[i].due)
+        }
+        let order: Option<RestOrder> = if ready.is_some() {
+            let got = orders.try_recv()
+            if got is .Err(.Closed) { return }
+            got.ok()
+        } else {
+            let got = orders.recv_timeout(std.num.max(soonest - now, 1) * 1_000_000)
+            if got is .Err(.Closed) { return }
+            got.ok()
+        }
+        match move order {
+            .Some(.Login(token)) => {
+                waiting.clear()
+                limits = Limits.new()
+                api = .Some(match place {
+                    .Discord => Api.discord(move token)
+                    .Local { rest, .. } => Api.local(rest, move token)
+                })
+                continue
+            }
+            .Some(.Logout) => { waiting.clear(); api = .None; continue }
+            .Some(.Do(job)) => {
+                let wait = if job is .Load { before, .. } && before != 0 { limits.history_page(now) } else { 0 }
+                waiting.push(Waiting { job, due: now + wait, asked: now })
+                continue
+            }
+            .None => {}
+        }
+        let .Some(i) = ready else { continue }
+        let .Some(a) = api else { waiting.clear(); continue }
+        let done = try a.run(mut limits, waiting[i].job)
+        if done is .Err(e) {
+            // (One that waits is kept in its place, so that messages keep their order.)
+            if e is .Held(ms) && now + ms <= waiting[i].asked + PATIENCE_MS {
+                waiting[i].due = now + ms
+                continue
+            }
+            tell(updates, waiting[i].job.failed(e))
+            if e is .LoggedOut { waiting.clear(); api = .None; continue }
+        }
+        let _ = waiting.try_remove(i)
+        if move done is .Ok(u) { tell(updates, move u) }
+    }
+}

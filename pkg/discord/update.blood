@@ -1,0 +1,77 @@
+/// What the network tells the window, and what the window asks of the network.
+namespace discord
+
+/// How the connection to Discord is doing.
+@derive(Eq, Show)
+pub enum Link {
+    Connecting,
+    Up,
+    /// Down, and why; the next try is in `wait_ms`.
+    Down { reason: str, wait_ms: u64 },
+    /// The token isn't valid.
+    BadLogin,
+    /// Discord won't take this client.
+    Refused(str),
+}
+
+/// One thing that changed.
+@derive(Eq, Show)
+pub enum Update {
+    Link(Link),
+    Ready(Ready),
+    GuildSet(Guild),
+    /// A server you left. (One that is only down for a while stays.)
+    GuildGone(u64),
+    ChannelSet(Channel),
+    ChannelGone(u64),
+    MessageNew(Message),
+    /// A message's text changed.
+    MessageEdited { channel: u64, id: u64, content: str },
+    MessageGone { channel: u64, id: u64 },
+    /// A page of a channel's messages, oldest first. `older` if it goes before those there.
+    Page { channel: u64, older: bool, messages: Vec<Message> },
+    PageFailed { channel: u64, why: str },
+    /// A message you sent arrived.
+    Sent { nonce: str, message: Message },
+    SendFailed { channel: u64, nonce: str, why: str },
+    /// The token is over, as REST said.
+    LoggedOut,
+}
+
+/// One request the window makes.
+@derive(Eq, Show)
+pub enum Job {
+    /// The newest messages of a channel, or those before `before` when it isn't 0.
+    Load { channel: u64, before: u64 },
+    Send { channel: u64, content: str, nonce: str },
+}
+
+/// What a gateway event means for the window, if anything. `me` is your own ID.
+pub fn Update.from_event(name: str, data: str, me: u64) -> Option<Update> {
+    if !wanted(name) { return .None }
+    let doc = try { std.json.Doc.parse(data)? } catch { std.json.Bad { .. } => return .None }
+    let d = doc.root()
+    match name {
+        "READY" => .Some(.Ready(Ready.from_json(d)))
+        "GUILD_CREATE" => .Some(.GuildSet(Guild.from_json(d, me)))
+        "GUILD_DELETE" => if flag_at(d, "unavailable") { .None } else { .Some(.GuildGone(id_at(d, "id"))) }
+        "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" => .Some(.ChannelSet(Channel.from_json(d)))
+        "CHANNEL_DELETE" | "THREAD_DELETE" => .Some(.ChannelGone(id_at(d, "id")))
+        "MESSAGE_CREATE" => .Some(.MessageNew(Message.from_json(d)))
+        "MESSAGE_UPDATE" => {
+            // (Without `content`, only an embed or a pin changed.)
+            if d.get("content") is .None { return .None }
+            .Some(.MessageEdited { channel: id_at(d, "channel_id"), id: id_at(d, "id"), content: text_at(d, "content") })
+        }
+        "MESSAGE_DELETE" => .Some(.MessageGone { channel: id_at(d, "channel_id"), id: id_at(d, "id") })
+        _ => .None
+    }
+}
+
+priv fn wanted(name: str) -> bool {
+    match name {
+        "READY" | "GUILD_CREATE" | "GUILD_DELETE" | "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE"
+            | "THREAD_CREATE" | "THREAD_DELETE" | "MESSAGE_CREATE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE" => true
+        _ => false
+    }
+}

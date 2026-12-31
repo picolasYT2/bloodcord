@@ -1,0 +1,259 @@
+/// The real workers, over real sockets, against a fake Discord on this computer.
+namespace discord
+
+/// Reads a request's head and returns its lines; "" ends it.
+priv fn fake_head(mut sock: http.Socket, dl: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let lines: Vec<str> = []
+    loop {
+        let .Some(line) = sock.read_line_str(8192, dl)? else { return lines }
+        if line.is_empty() { return lines }
+        lines.push(line)
+    }
+}
+
+priv fn fake_header(lines: Vec<str>, name: str) -> str {
+    for l in lines {
+        if std.text.ascii_lower_str(l).starts_with(name) { return l[name.len()..l.len()].trim() }
+    }
+    ""
+}
+
+priv fn fake_push(mut sock: http.Socket, opcode: u8, body: [u8], dl: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error } {
+    let out = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut out, true, opcode, body, .None)
+    sock.write_all(out.view_of(), dl)?
+}
+
+/// Reads the client's next text; "" when it closed. `rx` holds what came after it.
+priv fn fake_text(mut sock: http.Socket, mut rx: std.bytes.Bytes, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error } {
+    loop {
+        match http.ws_decode_frame(rx.view_of(), 65_536) {
+            .Frame { frame, consumed } => {
+                let text = std.text.from_utf8_lossy(frame.payload)
+                let code = frame.opcode
+                rx.consume(consumed)
+                if code == http.WS_OPCODE_TEXT { return text }
+                if code == http.WS_OPCODE_CLOSE { return "" }
+            }
+            _ => if sock.read(mut rx, 4096, dl)? == 0 { return "" }
+        }
+    }
+}
+
+priv fn fake_gateway(listener: std.os.Fd, after: Vec<str>, wait: bool, code: u16, dl: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    try { fake_gateway_talk(listener, after, wait, code, dl)? } catch {
+        std.sys.IoError { .. } => ["io", "", "", ""]
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } | tls.Error.Disabled => ["tls", "", "", ""]
+        std.io.TooLong { .. } | std.Malformed { .. } => ["head", "", "", ""]
+    }
+}
+
+/// One gateway connection: says HELLO, reads the introduction, answers with `after`, waits for
+/// one more text when `wait`, then closes with `code`. Returns what the client said.
+priv fn fake_gateway_talk(listener: std.os.Fd, after: Vec<str>, wait: bool, code: u16, dl: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let fd = std.sys.Net.accept(listener)?
+    let sock = http.Socket.from_fd(move fd)?
+    defer sock.close_before(0)
+    let head = fake_head(mut sock, dl)?
+    let said: Vec<str> = [head[0].clone(), fake_header(head, "user-agent:")]
+    let accept = http.websocket_accept_key(fake_header(head, "sec-websocket-key:"))
+    let reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    sock.write_all(reply, dl)?
+    let rx = std.bytes.Bytes.new()
+    fake_push(mut sock, http.WS_OPCODE_TEXT, "{\"op\":10,\"d\":{\"heartbeat_interval\":600000}}", dl)?
+    said.push(fake_text(mut sock, mut rx, dl)?)
+    for text in after { fake_push(mut sock, http.WS_OPCODE_TEXT, text, dl)? }
+    if wait { said.push(fake_text(mut sock, mut rx, dl)?) }
+    if code != 0 { fake_push(mut sock, http.WS_OPCODE_CLOSE, [(code >> 8).to_u8(), code.to_u8()], dl)? }
+    // Until the client leaves.
+    while fake_text(mut sock, mut rx, dl)? != "" {}
+    said
+}
+
+priv fn next_update(updates: std.sync.Channel<Update>) -> str {
+    match updates.recv_timeout(8_000_000_000) {
+        .Ok(u) => match u {
+            .Link(.Connecting) => "connecting"
+            .Link(.Up) => "up"
+            .Link(.Down { .. }) => "down"
+            .Link(.BadLogin) => "bad login"
+            .Link(.Refused(_)) => "refused"
+            .Ready(r) => "ready ${r.user.username} ${r.guilds.len()}"
+            .MessageNew(m) => "message ${m.content}"
+            .Page { older, messages, .. } => "page $older ${messages.len()} ${messages[0].content}"
+            .PageFailed { why, .. } => "page failed $why"
+            .Sent { nonce, message } => "sent $nonce ${message.id}"
+            .SendFailed { why, .. } => "send failed $why"
+            .LoggedOut => "logged out"
+            _ => "other"
+        }
+        .Err(_) => "nothing"
+    }
+}
+
+test "the gateway worker logs in, delivers events, resumes after a drop and stops at a bad token" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let place = Place.Local { gateway: std.sys.Net.local_port(listener)?, rest: 1 }
+        let dl = http.read_deadline(std.sys.Clock.now(), 10_000)
+        let orders = std.sync.Channel.unbounded<GatewayOrder>()
+        defer std.sync.Channel.release(move orders)
+        let updates = std.sync.Channel.unbounded<Update>()
+        defer std.sync.Channel.release(move updates)
+        // Bigger than Blood's own limit for a frame.
+        let padding = std.text.repeat("x", 5 * 1024 * 1024)
+        let ready = "{\"op\":0,\"t\":\"READY\",\"s\":1,\"d\":{\"user\":{\"id\":\"1\",\"username\":\"yo\"},\"guilds\":[],\"session_id\":\"s1\",\"relleno\":\"$padding\"}}"
+        let message = "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"s\":2,\"d\":{\"id\":\"9\",\"channel_id\":\"20\",\"content\":\"hola\"}}"
+        let resumed = "{\"op\":0,\"t\":\"RESUMED\",\"s\":3,\"d\":{}}"
+        let seen: Vec<str> = []
+        let (first, second) = scope {
+            let server = fork {
+                let a = fake_gateway(listener, [ready.clone(), message.clone()], true, 4000, dl)
+                let b = fake_gateway(listener, [resumed.clone()], false, 4004, dl)
+                (a, b)
+            }
+            let worker = fork { gateway_worker(place, orders, updates) }
+            let _ = orders.send(.Login("clave"))
+            for _i in 0..4 { seen.push(next_update(updates)) }
+            let _ = orders.send(.Watch(10))
+            for _i in 0..4 { seen.push(next_update(updates)) }
+            let said = server.join_ok()
+            std.sync.Channel.close(orders)
+            worker.join_ok()
+            said
+        }
+        assert seen == ["connecting", "up", "ready yo 0", "message hola", "down", "connecting", "up", "bad login"]
+        assert first[0] == "GET /?encoding=json&v=9 HTTP/1.1" && first[1] == "BloodCord/0.1.0"
+        assert first[2].starts_with("{\"op\":2,\"d\":{\"token\":\"clave\"")
+        assert first[3] == subscribe_text(10)
+        assert second[2] == "{\"op\":6,\"d\":{\"token\":\"clave\",\"session_id\":\"s1\",\"seq\":2}}"
+    }
+}
+
+/// Answers one request per entry of `answers` (each a whole response); returns the requests as
+/// "first line|authorization|body".
+priv fn fake_rest(listener: std.os.Fd, answers: Vec<str>, dl: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    [fake_rest_once(listener, a, dl) for a in answers]
+}
+
+priv fn fake_rest_once(listener: std.os.Fd, answer: str, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    try { fake_rest_talk(listener, answer, dl)? } catch {
+        std.sys.IoError { .. } => "io"
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } | tls.Error.Disabled => "tls"
+        std.io.TooLong { .. } | std.Malformed { .. } => "head"
+    }
+}
+
+priv fn fake_rest_talk(listener: std.os.Fd, answer: str, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let fd = std.sys.Net.accept(listener)?
+    let sock = http.Socket.from_fd(move fd)?
+    defer sock.close_before(dl)
+    let head = fake_head(mut sock, dl)?
+    let size = std.num.parse_u64(fake_header(head, "content-length:")) ?? 0
+    let body = std.bytes.Bytes.new()
+    while body.len() < size { if sock.read(mut body, size - body.len(), dl)? == 0 { break } }
+    sock.write_all(answer, dl)?
+    "${head[0]}|${fake_header(head, "authorization:")}|${std.text.from_utf8_lossy(body.view_of())}"
+}
+
+priv fn answer(status: str, headers: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n${headers}Connection: close\r\n\r\n$body"
+}
+
+test "the REST worker loads, sends, waits out a 429 and stops at a 401" {
+    provide {
+        std.sys.Host, tls.Unaudited, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let place = Place.Local { gateway: 1, rest: std.sys.Net.local_port(listener)? }
+        let dl = http.read_deadline(std.sys.Clock.now(), 10_000)
+        let orders = std.sync.Channel.unbounded<RestOrder>()
+        defer std.sync.Channel.release(move orders)
+        let updates = std.sync.Channel.unbounded<Update>()
+        defer std.sync.Channel.release(move updates)
+        let answers: Vec<str> = [
+            answer("200 OK", "", "[{\"id\":\"2\",\"content\":\"nuevo\"},{\"id\":\"1\",\"content\":\"viejo\"}]"),
+            answer("429 Too Many Requests", "", "{\"retry_after\":0.3,\"global\":false}"),
+            answer("200 OK", "X-RateLimit-Remaining: 4\r\nX-RateLimit-Reset-After: 5\r\n", "{\"id\":\"77\",\"channel_id\":\"20\",\"content\":\"a\\\"b\"}"),
+            answer("403 Forbidden", "", "{\"message\":\"Missing Access\",\"code\":50001}"),
+            answer("401 Unauthorized", "", "{\"message\":\"401: Unauthorized\"}"),
+        ]
+        let seen: Vec<str> = []
+        let took: u64 = 0
+        let said = scope {
+            let server = fork { fake_rest(listener, answers, dl) }
+            let worker = fork { rest_worker(place, orders, updates) }
+            let _ = orders.send(.Login("clave"))
+            let _ = orders.send(.Do(.Load { channel: 20, before: 0 }))
+            seen.push(next_update(updates))
+            let from = std.sys.Clock.now()
+            let _ = orders.send(.Do(.Send { channel: 20, content: "a\"b", nonce: "n1" }))
+            seen.push(next_update(updates))
+            took = (std.sys.Clock.now() - from) / 1_000_000
+            for _i in 0..2 {
+                let _ = orders.send(.Do(.Load { channel: 21, before: 5 }))
+                seen.push(next_update(updates))
+            }
+            let r = server.join_ok()
+            std.sync.Channel.close(orders)
+            worker.join_ok()
+            r
+        }
+        assert seen == ["page false 2 viejo", "sent n1 77", "page failed Missing Access", "logged out"]
+        assert took >= 300
+        assert said[0] == "GET /channels/20/messages?limit=50 HTTP/1.1|clave|"
+        assert said[1] == "POST /channels/20/messages HTTP/1.1|clave|{\"content\":\"a\\\"b\",\"nonce\":\"n1\",\"tts\":false}"
+        assert said[2] == said[1]
+        assert said[3].starts_with("GET /channels/21/messages?limit=50&before=5 ")
+        assert said.len() == 5
+    }
+}
+
+test "errors read as Discord meant them, and a captcha is reported, not answered" {
+    assert refusal(400, "{\"captcha_key\":[\"captcha-required\"],\"captcha_sitekey\":\"x\"}") == .Captcha
+    assert refusal(401, "") == .LoggedOut
+    assert refusal(500, "<html>") == .Refused { status: 500, why: "" }
+    assert refusal(403, "{\"message\":\"Missing Access\"}").explain() == "Missing Access"
+}
+
+test "a request that gets no answer is retried when it reads, never when it writes" {
+    let down = http.StubReply.Err { kind: .Timeout(.Connect) }
+    provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(down) }), std.sys.Clock.Test } {
+        let api = Api.discord("clave")
+        let limits = Limits.new()
+        let a = try api.run(mut limits, .Load { channel: 1, before: 0 })
+        assert a == .Err(.Unreachable("tardó demasiado"))
+        assert http.ClientStubCtrl.request_count() == 3
+        let b = try api.run(mut limits, .Send { channel: 1, content: "x", nonce: "1" })
+        assert b is .Err(_)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+        for r in sent { assert r.url.starts_with("https://discord.com/api/v9/") }
+    }
+}
+
+test "redirects aren't followed, so the token stays with Discord" {
+    let away = http.StubReply.Ok { status: 302, headers: http.ClientHeaders.new(), body: [] }
+    provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(away) }), std.sys.Clock.Test } {
+        let api = Api.discord("clave")
+        let limits = Limits.new()
+        assert (try api.run(mut limits, .Load { channel: 1, before: 0 })) == .Err(.Refused { status: 302, why: "" })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
