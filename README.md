@@ -10,15 +10,36 @@ Porta por partes [RustCord](https://github.com/VRonGitHub/RustCord) (commit `c62
 
 ## Estado
 
+Primera versión. Lo probado se ha probado con el modo demo y con servidores falsos locales, **nunca con el
+Discord real**.
+
 | Parte | Estado |
 |---|---|
-| 1. Proyecto y ventana mínima | Hecha y probada en Linux. El `.exe` lo genera y prueba el workflow `windows.yml` |
-| 2. Modelos, REST con límites y gateway | Pendiente |
-| 3. Interfaz: servidores, canales, mensajes y mensajes directos | Pendiente |
-| 4. Modo demo | Pendiente |
-| 5. Inicio de sesión y token en el Credential Manager de Windows | Pendiente |
+| Ventana y proyecto | Hecho |
+| Modelos, REST con límites de peticiones, gateway con heartbeat, resume y reconexión | Hecho |
+| Servidores, canales, mensajes, historial, enviar mensajes y mensajes directos | Hecho |
+| Modo demo, sin cuenta | Hecho |
+| Entrar con token y guardarlo en el Credential Manager de Windows | Hecho |
 
-Voz, vídeo, plugins y temas quedan para después.
+Todavía no hay: imágenes ni avatares, reacciones, editar, borrar o responder mensajes, hilos, foros, marcar como
+leído en Discord, notificaciones, varias líneas al escribir, voz, vídeo, plugins ni temas.
+
+## Seguridad
+
+- El token solo se envía a `https://discord.com/api/v9` y a `wss://*.discord.gg`, siempre por TLS 1.3 y con el
+  certificado comprobado contra los de Windows. No se siguen redirecciones.
+- El token no se muestra al escribirlo, no se escribe en ningún archivo ni registro, y en Windows lo cifra el
+  Credential Manager (`BloodCord/token`), solo en ese PC. "Cerrar sesión" lo borra de ahí, pero no lo anula en Discord.
+- BloodCord se identifica ante Discord como BloodCord. A diferencia de RustCord, no imita a un navegador, así que
+  Discord puede distinguirlo de su cliente oficial. Si Discord pide un captcha, avisa y no lo resuelve.
+
+## Cómo está hecho
+
+| Paquete | Qué hace |
+|---|---|
+| `app` | La ventana. `state.blood` es la lógica, `view.blood` el dibujo, `demo.blood` la cuenta inventada |
+| `pkg/discord` | El protocolo. `gateway.blood` y `ratelimit.blood` son lógica pura; `live.blood` y `rest.blood` usan la red |
+| `pkg/vault` | El Credential Manager de Windows |
 
 ## Compilar en Windows 11 x64
 
