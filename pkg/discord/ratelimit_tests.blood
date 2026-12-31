@@ -1,0 +1,80 @@
+namespace discord
+
+test "routes keep the first major ID and drop the others" {
+    assert route_key("GET", "/channels/123/messages?limit=50") == "GET/channels/123/messages"
+    assert route_key("DELETE", "/channels/123/messages/456") == "DELETE/channels/123/messages/:id"
+    assert route_key("GET", "/users/9/profile") == "GET/users/:id/profile"
+    assert route_key("PATCH", "/users/@me/guilds/7/settings") == "PATCH/users/@me/guilds/7/settings"
+}
+
+test "an unknown route goes at once" {
+    let l = Limits.new()
+    assert l.reserve("r", 1000) == 0
+}
+
+test "a used-up route waits for its reset, then lets one ask" {
+    let l = Limits.new()
+    l.update("r", .Some("1"), .Some("2.5"), 1000)
+    assert l.reserve("r", 1000) == 0
+    assert l.reserve("r", 1100) == 2400
+    assert l.reserve("other", 1100) == 0
+    // The hold is over: one goes, the next waits for its answer.
+    assert l.reserve("r", 3500) == 0
+    assert l.reserve("r", 3500) == 5000
+    l.update("r", .Some("4"), .Some("1"), 3600)
+    assert l.reserve("r", 3600) == 0
+}
+
+test "an answer that says nothing lets the next one ask after a hold" {
+    let l = Limits.new()
+    l.update("r", .Some("0"), .Some("1"), 0)
+    assert l.reserve("r", 1000) == 0
+    l.update("r", .None, .None, 1200)
+    assert l.reserve("r", 1200) == 0
+}
+
+test "a late answer never ends a hold Discord set" {
+    let l = Limits.new()
+    l.limited("r", .Some(10.0), false, 0)
+    l.update("r", .Some("5"), .Some("1"), 100)
+    assert l.reserve("r", 100) == 9950
+}
+
+test "a 429 holds its route and a global one holds everything" {
+    let l = Limits.new()
+    l.limited("r", .Some(1.5), false, 0)
+    assert l.reserve("r", 0) == 1550 && l.reserve("x", 0) == 0
+    l.limited("r", .Some(3.0), true, 0)
+    assert l.reserve("x", 0) == 3050
+    assert l.reserve("x", 3050) == 0
+}
+
+test "a 429 without a time holds a minute, and absurd times are capped" {
+    let l = Limits.new()
+    l.limited("r", .None, false, 0)
+    assert l.reserve("r", 0) == 60_050
+    l.limited("s", .Some(1.0e300), false, 0)
+    assert l.reserve("s", 0) == 86_400_050
+    l.update("t", .Some("0"), .Some("-4"), 7)
+    assert l.reserve("t", 7) == 0
+    l.update("u", .Some("nada"), .Some("nan"), 7)
+    assert l.reserve("u", 7) == 0
+}
+
+test "older pages go three at once, then one every two seconds" {
+    let l = Limits.new()
+    for _i in 0..3 { assert l.history_page(1000) == 0 }
+    assert l.history_page(1000) == 2000
+    assert l.history_page(1000) == 4000
+}
+
+test "a long scroll back slows to a page every ten seconds" {
+    let l = Limits.new()
+    let now: u64 = 0
+    let last: u64 = 0
+    for _i in 0..60 {
+        last = l.history_page(now)
+        now += std.num.max(last, 1)
+    }
+    assert last > 9000 && last <= 10_000
+}

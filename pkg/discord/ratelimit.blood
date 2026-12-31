@@ -1,0 +1,169 @@
+/// Pacing for Discord's REST API, from RustCord's `ratelimit.rs`.
+///
+/// Every answer says how many more requests its route may make and when that count resets.
+/// Requests wait for the reset instead of running into a 429; a 429 holds back its route, or
+/// everything for the global limit. Times are milliseconds on a clock the caller passes in.
+namespace discord
+
+/// Longest hold a request waits out. One held longer isn't sent at all: asking early counts
+/// against the account, and a message written now shouldn't go out many minutes later.
+pub const PATIENCE_MS: u64 = 61_000
+/// Longest Discord is taken at its word.
+priv const MAX_HOLD_MS: u64 = 86_400_000
+/// How long a hold is when Discord doesn't say it.
+priv const UNSAID_MS: u64 = 60_000
+/// How long the answer to the first request after a hold is waited for.
+priv const FIRST_ANSWER_MS: u64 = 5_000
+
+/// What Discord last said about a route.
+@derive(Copy)
+priv struct Route {
+    remaining: u64
+    reset_at: u64
+    /// Discord itself takes nothing more until then. (A count that only ran out here is for
+    /// the next answer to correct.)
+    used_up: bool = false
+    /// Its hold is over, and one request is out to hear what may follow.
+    asking: bool = false
+}
+
+/// What Discord said about every route, and the global hold.
+pub struct Limits {
+    priv routes: Map<str, Route> = Map.new()
+    priv global_until: u64 = 0
+    priv history: Bucket = Bucket { tokens: 3.0, capacity: 3.0, per_ms: 0.0005 }
+    priv history_long: Bucket = Bucket { tokens: 30.0, capacity: 30.0, per_ms: 0.0001 }
+}
+
+/// Limits nothing has been said about yet.
+pub fn Limits.new() -> Limits { Limits {} }
+
+/// The route a request counts against: its method and path without the query, with every ID but
+/// the first channel, server or webhook ID (each of those has limits of its own) replaced.
+pub fn route_key(method: str, path: str) -> str {
+    let end = std.bytes.find_byte(path, 0, path.len(), '?')
+    let key = method.clone()
+    let prev = ""
+    let major_seen = false
+    let bare = path[0..end].clone()
+    for seg in bare.split("/") {
+        if seg.is_empty() { continue }
+        key.push("/")
+        let is_id = true
+        for b in std.bytes.of_str(seg) { if b < '0' || b > '9' { is_id = false } }
+        let major = prev == "channels" || prev == "guilds" || prev == "webhooks"
+        if is_id && !(major && !major_seen) {
+            key.push(":id")
+        } else {
+            if is_id { major_seen = true }
+            key.push(seg)
+        }
+        prev = seg.clone()
+    }
+    key
+}
+
+/// How long `route` waits from `now` on; 0 means go, and counts the request.
+pub fn Limits.reserve(mut l: Limits, route: str, now: u64) -> u64 {
+    let known = l.routes.get_cloned(route)
+    let until = l.global_until
+    if known is .Some(r) && r.remaining == 0 { until = std.num.max(until, r.reset_at) }
+    if until > now { return until - now }
+    let .Some(r) = known else { return 0 }
+    if r.reset_at <= now && r.remaining == 0 {
+        // Its hold is over. One request hears what the new window allows, and whoever else
+        // waited goes by that.
+        l.routes.insert(route.clone(), Route { remaining: 0, reset_at: now + FIRST_ANSWER_MS, asking: true })
+    } else if r.reset_at <= now {
+        // Its window is over; the next answer says what the new one allows.
+        let _ = l.routes.remove(route)
+    } else {
+        let left = r.remaining - 1
+        // (Whether more may follow is for the answer to say. Not all do.)
+        let reset_at = if left == 0 { std.num.min(r.reset_at, now + UNSAID_MS) } else { r.reset_at }
+        l.routes.insert(route.clone(), Route { remaining: left, reset_at, ..r })
+    }
+    0
+}
+
+priv fn seconds_to_ms(s: f64) -> u64 {
+    if !std.f64.is_finite(s) || s < 0.0 { return 0 }
+    std.num.min((s * 1000.0).to_u64(), MAX_HOLD_MS)
+}
+
+/// Remembers what an answer's `X-RateLimit-Remaining` and `X-RateLimit-Reset-After` headers
+/// say about its route.
+pub fn Limits.update(mut l: Limits, route: str, remaining: Option<str>, reset_after: Option<str>, now: u64) {
+    let left: Option<u64> = if remaining is .Some(s) { parsed_count(s) } else { .None }
+    let after: Option<f64> = if reset_after is .Some(s) { parsed_seconds(s) } else { .None }
+    let known = l.routes.get_cloned(route)
+    match (left, after) {
+        (.Some(n), .Some(secs)) => {
+            let reset_at = now + seconds_to_ms(secs)
+            // What Discord said is used up stays so until its time. The answer to a request
+            // made before can put that off, but never ends it.
+            if known is .Some(r) && r.used_up && r.reset_at > now && (n > 0 || r.reset_at > reset_at) { return }
+            // Routes whose window is over say nothing any more: drop them now and then.
+            if l.routes.len() >= 256 { l.forget_old(now) }
+            l.routes.insert(route.clone(), Route { remaining: n, reset_at, used_up: n == 0 })
+        }
+        _ => {
+            // Nothing is said. After a hold the next one goes then, still alone.
+            if known is .Some(r) && r.asking { l.routes.insert(route.clone(), Route { reset_at: now, ..r }) }
+        }
+    }
+}
+
+priv fn parsed_count(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s.trim())?) } catch { _ => .None }
+}
+
+priv fn parsed_seconds(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+}
+
+priv fn Limits.forget_old(mut l: Limits, now: u64) {
+    let old: Vec<str> = []
+    l.routes.for_each { k, r => if r.reset_at <= now { old.push(k.clone()) } }
+    for k in old { let _ = l.routes.remove(k) }
+}
+
+/// Discord answered 429: hold the route, or everything for the global limit, for `retry_after`
+/// seconds (`.None` when it didn't say).
+pub fn Limits.limited(mut l: Limits, route: str, retry_after: Option<f64>, global: bool, now: u64) {
+    let ms = if retry_after is .Some(s) { seconds_to_ms(s) } else { UNSAID_MS }
+    let until = now + ms + 50
+    if global {
+        l.global_until = std.num.max(l.global_until, until)
+        return
+    }
+    // (Of two holds the longer one counts.)
+    let reset_at = until
+    if l.routes.get_cloned(route) is .Some(r) && r.used_up { reset_at = std.num.max(until, r.reset_at) }
+    l.routes.insert(route.clone(), Route { remaining: 0, reset_at, used_up: true })
+}
+
+/// A token bucket: `capacity` at once, refilled at `per_ms`. Taking from an empty one reserves
+/// the next token, so callers queue up instead of racing.
+@derive(Copy)
+priv struct Bucket {
+    tokens: f64
+    capacity: f64
+    per_ms: f64
+    at: u64 = 0
+}
+
+priv fn Bucket.take(mut b: Bucket, now: u64) -> u64 {
+    let passed = if now > b.at { now - b.at } else { 0 }
+    b.tokens = std.f64.min(b.tokens + passed.to_f64() * b.per_ms, b.capacity) - 1.0
+    b.at = now
+    if b.tokens >= 0.0 { 0 } else { (-b.tokens / b.per_ms).to_u64() }
+}
+
+/// How long the next page of older messages waits: 3 at once, then one every 2 s, and one every
+/// 10 s after about 30. Reading years of history at network speed isn't what a person does.
+pub fn Limits.history_page(mut l: Limits, now: u64) -> u64 {
+    let short = l.history.take(now)
+    let long = l.history_long.take(now)
+    std.num.max(short, long)
+}

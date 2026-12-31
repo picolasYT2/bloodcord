@@ -1,0 +1,11 @@
+/// `discord`: Discord's data, REST API and gateway. Ported from RustCord's `crates/discord`.
+/// The models, rate limits and gateway session are pure; only `rest.blood` and `live.blood`
+/// reach the network.
+Package {
+    name: "discord"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

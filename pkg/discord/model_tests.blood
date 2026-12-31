@@ -1,0 +1,86 @@
+namespace discord
+
+priv const READY: str = """
+{"user":{"id":"1","username":"yo","global_name":"Yo"},
+ "guilds":[{"id":"10","name":"Taller","owner_id":"2",
+   "roles":[{"id":"10","permissions":"3072"},{"id":"11","permissions":"0"}],
+   "members":[{"user":{"id":"1"},"roles":["11"]}],
+   "channels":[
+     {"id":"20","type":0,"name":"general","position":1,"topic":null,"last_message_id":"900"},
+     {"id":"21","type":0,"name":"secreto","position":2,"permission_overwrites":[{"id":"10","type":0,"allow":"0","deny":"1024"}]},
+     {"id":"22","type":0,"name":"equipo","position":3,"permission_overwrites":[{"id":"10","type":0,"allow":"0","deny":"1024"},{"id":"11","type":0,"allow":"1024","deny":"0"}]},
+     {"id":"23","type":0,"name":"avisos","position":4,"permission_overwrites":[{"id":"1","type":1,"allow":"0","deny":"2048"}]},
+     {"id":"24","type":99,"name":"futuro"}]}],
+ "private_channels":[{"id":"30","type":1,"recipients":[{"id":"3","username":"ana"}]}],
+ "algo_nuevo":[1,2,{"x":null}]}
+"""
+
+priv fn doc(text: str) -> std.json.Doc { std.json.Doc.parse(text) ?? std.json.Doc.new() }
+
+test "the classic READY gives servers, channels and direct messages" {
+    let d = doc(READY)
+    let r = Ready.from_json(d.root())
+    assert r.user.shown() == "Yo"
+    assert r.guilds.len() == 1
+    let g = r.guilds[0]
+    assert g.name == "Taller" && g.my_roles == [11]
+    assert g.channels.len() == 5
+    assert g.channels[0].guild_id == 10 && g.channels[0].last_message_id == 900
+    assert g.channels[0].topic == ""
+    assert g.channels[4].kind is .Other
+    assert r.dms[0].shown() == "ana"
+}
+
+test "the compact READY names people by ID and keeps your roles apart" {
+    let d = doc("""
+{"user":{"id":"1"},"users":[{"id":"3","username":"ana"},{"id":"4","username":"leo"}],
+      "guilds":[{"id":"10","properties":{"name":"Taller","owner_id":"2"}}],
+      "merged_members":[[{"user_id":"1","roles":["11","12"]}]],
+      "private_channels":[{"id":"30","type":3,"recipient_ids":["4","3"]}]}
+""")
+    let r = Ready.from_json(d.root())
+    assert r.guilds[0].name == "Taller" && r.guilds[0].owner_id == 2
+    assert r.guilds[0].my_roles == [11, 12]
+    assert r.dms[0].shown() == "leo, ana"
+}
+
+test "channel rules decide who sees and who writes" {
+    let d = doc(READY)
+    let r = Ready.from_json(d.root())
+    let g = r.guilds[0]
+    assert g.can_see(g.channels[0], 1) && g.can_send(g.channels[0], 1)
+    assert !g.can_see(g.channels[1], 1) && !g.can_send(g.channels[1], 1)
+    assert g.can_see(g.channels[2], 1)
+    assert g.can_see(g.channels[3], 1) && !g.can_send(g.channels[3], 1)
+    // The owner sees everything.
+    assert g.can_see(g.channels[1], 2)
+}
+
+test "an administrator sees every channel" {
+    let g = Guild { id: 10, owner_id: 2, roles: [Role { id: 11, permissions: 8 }], my_roles: [11] }
+    let c = Channel { id: 21, overwrites: [Overwrite { id: 10, deny: 1024 }] }
+    assert g.can_see(c, 1) && g.can_send(c, 1)
+}
+
+test "a message keeps its author, files and the message it answers" {
+    let d = doc("""
+{"id":"5","channel_id":"20","author":{"id":"3","username":"ana","bot":true},"content":"hola \\ud83d\\ude00",
+      "timestamp":"2026-12-31T10:00:00+00:00","edited_timestamp":"2026-12-31T10:01:00+00:00","type":19,"nonce":123,
+      "attachments":[{"filename":"a.png","url":"https://cdn.discordapp.com/a.png","size":10}],"embeds":[{}],
+      "referenced_message":{"id":"4","content":"antes","author":{"id":"1","username":"yo"}}}
+""")
+    let m = Message.from_json(d.root())
+    assert m.content == "hola 😀" && m.author.bot && m.edited && m.kind == 19
+    assert m.attachments[0].name == "a.png" && m.embeds == 1
+    assert m.reply == .Some(Reply { id: 4, author: "yo", content: "antes" })
+}
+
+test "values of the wrong type read as defaults, never as a failure" {
+    let d = doc("""
+{"id":{},"channel_id":"no","author":[],"content":7,"attachments":"x","mentions":null,"referenced_message":null}
+""")
+    let m = Message.from_json(d.root())
+    assert m == Message {}
+    let r = Ready.from_json(doc("[]").root())
+    assert r == Ready {}
+}

@@ -1,5 +1,9 @@
 /// BloodCord: a desktop Discord client written in Blood, ported in parts from RustCord.
 Workspace {
     toolchain: "0.0.28"
-    members: ["app"]
+    members: ["app", "pkg/*"]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }

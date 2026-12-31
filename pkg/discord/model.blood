@@ -1,0 +1,357 @@
+/// The parts of Discord's objects BloodCord reads. Every reader takes what is there and leaves
+/// defaults for the rest: Discord adds, drops and nulls fields without notice.
+/// An ID (a "snowflake") is a `u64`; 0 is none.
+namespace discord
+
+/// Permission bit: see a channel at all.
+pub const VIEW_CHANNEL: u64 = 1 << 10
+/// Permission bit: write in a channel.
+pub const SEND_MESSAGES: u64 = 1 << 11
+/// Permission bit: everything, whatever a channel says.
+pub const ADMINISTRATOR: u64 = 1 << 3
+
+/// Someone on Discord.
+@derive(Eq, Show)
+pub struct User {
+    pub id: u64 = 0
+    pub username: str = ""
+    pub global_name: str = ""
+    pub bot: bool = false
+}
+
+/// The name shown for `u`.
+pub fn User.shown(u: User) -> str {
+    if u.global_name.is_empty() { u.username.clone() } else { u.global_name.clone() }
+}
+
+/// A server role: only what permissions need.
+@derive(Copy, Eq, Show)
+pub struct Role {
+    pub id: u64 = 0
+    pub permissions: u64 = 0
+}
+
+/// What a channel allows or denies a role (`member: false`) or one person.
+@derive(Copy, Eq, Show)
+pub struct Overwrite {
+    pub id: u64 = 0
+    pub member: bool = false
+    pub allow: u64 = 0
+    pub deny: u64 = 0
+}
+
+/// What a channel is for, from its `type` number.
+@derive(Copy, Eq, Show)
+pub enum ChannelKind { Text, Dm, Voice, Group, Category, News, Thread, Forum, Other }
+
+/// Reads a channel's `type`.
+pub fn ChannelKind.from_number(n: u64) -> ChannelKind {
+    match n {
+        0 => .Text
+        1 => .Dm
+        2 | 13 => .Voice
+        3 => .Group
+        4 => .Category
+        5 => .News
+        10 | 11 | 12 => .Thread
+        15 | 16 => .Forum
+        _ => .Other
+    }
+}
+
+/// Whether messages are read and written there.
+pub fn ChannelKind.has_messages(k: ChannelKind) -> bool {
+    k is .Text | .Dm | .Group | .News | .Thread
+}
+
+/// A server's channel, a thread, a direct message or a group.
+@derive(Eq, Show)
+pub struct Channel {
+    pub id: u64 = 0
+    pub guild_id: u64 = 0
+    pub kind: ChannelKind = .Other
+    pub name: str = ""
+    pub topic: str = ""
+    pub position: i64 = 0
+    pub parent_id: u64 = 0
+    pub last_message_id: u64 = 0
+    pub recipients: Vec<User> = []
+    pub overwrites: Vec<Overwrite> = []
+}
+
+/// The name shown for `c`: its own, or the names of the people in it.
+pub fn Channel.shown(c: Channel) -> str {
+    if !c.name.is_empty() { return c.name.clone() }
+    let names = [u.shown() for u in c.recipients]
+    if names.is_empty() { "Sin nombre" } else { std.text.join(names, ", ") }
+}
+
+/// A server.
+@derive(Eq, Show)
+pub struct Guild {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub owner_id: u64 = 0
+    pub unavailable: bool = false
+    pub roles: Vec<Role> = []
+    pub channels: Vec<Channel> = []
+    /// The roles you have there.
+    pub my_roles: Vec<u64> = []
+}
+
+/// A file sent with a message.
+@derive(Eq, Show)
+pub struct Attachment {
+    pub name: str = ""
+    pub url: str = ""
+    pub size: u64 = 0
+}
+
+/// The message another one answers.
+@derive(Eq, Show)
+pub struct Reply {
+    pub id: u64 = 0
+    pub author: str = ""
+    pub content: str = ""
+}
+
+/// A message.
+@derive(Eq, Show)
+pub struct Message {
+    pub id: u64 = 0
+    pub channel_id: u64 = 0
+    pub author: User = User {}
+    pub content: str = ""
+    /// When it was sent, as Discord writes it (RFC 3339).
+    pub timestamp: str = ""
+    pub edited: bool = false
+    pub kind: u64 = 0
+    pub nonce: str = ""
+    pub mentions: Vec<User> = []
+    pub attachments: Vec<Attachment> = []
+    pub embeds: u64 = 0
+    pub reply: Option<Reply> = .None
+}
+
+/// Everything READY says that BloodCord keeps.
+@derive(Eq, Show)
+pub struct Ready {
+    pub user: User = User {}
+    pub guilds: Vec<Guild> = []
+    pub dms: Vec<Channel> = []
+}
+
+/// The string at `key`, or "".
+pub fn text_at(n: std.json.DocNode, key: str) -> str {
+    let .Some(x) = n.get(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// The number at `key`, or 0.
+pub fn number_at(n: std.json.DocNode, key: str) -> u64 {
+    let .Some(x) = n.get(key) else { return 0 }
+    x.as_u64() ?? 0
+}
+
+/// The boolean at `key`, or false.
+pub fn flag_at(n: std.json.DocNode, key: str) -> bool {
+    let .Some(x) = n.get(key) else { return false }
+    x.as_bool() ?? false
+}
+
+/// An ID or bit set, which Discord writes as a string; 0 if it is neither that nor a number.
+pub fn id_of(n: std.json.DocNode) -> u64 {
+    if n.as_str() is .Some(s) { return std.num.parse_u64(s) ?? 0 }
+    n.as_u64() ?? 0
+}
+
+/// The ID or bit set at `key`, or 0.
+pub fn id_at(n: std.json.DocNode, key: str) -> u64 {
+    let .Some(x) = n.get(key) else { return 0 }
+    id_of(x)
+}
+
+/// Reads each element of the array at `key`; nothing if there is none.
+priv fn list_at<T>(n: std.json.DocNode, key: str, read: std.json.DocNode -> T) -> Vec<T> {
+    let out: Vec<T> = []
+    let .Some(xs) = n.get(key) else { return out }
+    if !xs.is_array() { return out }
+    let it = xs.elems()
+    while it.next(xs) is .Some(x) { out.push(read(x)) }
+    out
+}
+
+/// Reads a user.
+pub fn User.from_json(n: std.json.DocNode) -> User {
+    User {
+        id: id_at(n, "id")
+        username: text_at(n, "username")
+        global_name: text_at(n, "global_name")
+        bot: flag_at(n, "bot")
+    }
+}
+
+priv fn role_from(n: std.json.DocNode) -> Role {
+    Role { id: id_at(n, "id"), permissions: id_at(n, "permissions") }
+}
+
+priv fn overwrite_from(n: std.json.DocNode) -> Overwrite {
+    // (`type` is 0 for a role and 1 for a person; old payloads say "role" and "member".)
+    let member = number_at(n, "type") == 1 || text_at(n, "type") == "member"
+    Overwrite { id: id_at(n, "id"), member, allow: id_at(n, "allow"), deny: id_at(n, "deny") }
+}
+
+/// Reads a channel. One inside a server's list doesn't name the server: see [[Guild.from_json]].
+pub fn Channel.from_json(n: std.json.DocNode) -> Channel {
+    let position: i64 = if n.get("position") is .Some(p) { p.as_i64() ?? 0 } else { 0 }
+    Channel {
+        id: id_at(n, "id")
+        guild_id: id_at(n, "guild_id")
+        kind: ChannelKind.from_number(number_at(n, "type"))
+        name: text_at(n, "name")
+        topic: text_at(n, "topic")
+        position
+        parent_id: id_at(n, "parent_id")
+        last_message_id: id_at(n, "last_message_id")
+        recipients: list_at(n, "recipients", { x => User.from_json(x) })
+        overwrites: list_at(n, "permission_overwrites", { x => overwrite_from(x) })
+    }
+}
+
+/// Reads a server. `me` finds your own roles among its members.
+pub fn Guild.from_json(n: std.json.DocNode, me: u64) -> Guild {
+    let id = id_at(n, "id")
+    // READY's compact form keeps a server's details under `properties`.
+    let named = if n.get("properties") is .Some(p) { p.is_object() } else { false }
+    let details = if named { n.get("properties") ?? n } else { n }
+    let channels = list_at(n, "channels", { x => Channel.from_json(x) })
+    for c in mut channels { c.guild_id = id }
+    let my_roles: Vec<u64> = []
+    if n.get("members") is .Some(members) && members.is_array() {
+        let it = members.elems()
+        while it.next(members) is .Some(m) {
+            if member_id(m) == me { my_roles = list_at(m, "roles", { r => id_of(r) }) }
+        }
+    }
+    Guild {
+        id
+        name: text_at(details, "name")
+        owner_id: id_at(details, "owner_id")
+        unavailable: flag_at(n, "unavailable")
+        roles: list_at(n, "roles", { x => role_from(x) })
+        channels
+        my_roles
+    }
+}
+
+priv fn member_id(m: std.json.DocNode) -> u64 {
+    if m.get("user") is .Some(u) { id_at(u, "id") } else { id_at(m, "user_id") }
+}
+
+/// Reads a message.
+pub fn Message.from_json(n: std.json.DocNode) -> Message {
+    let author = if n.get("author") is .Some(a) { User.from_json(a) } else { User {} }
+    let reply: Option<Reply> = if n.get("referenced_message") is .Some(r) && r.is_object() {
+        let by = if r.get("author") is .Some(a) { User.from_json(a) } else { User {} }
+        .Some(Reply { id: id_at(r, "id"), author: by.shown(), content: text_at(r, "content") })
+    } else {
+        .None
+    }
+    let embeds: u64 = if n.get("embeds") is .Some(e) && e.is_array() { e.len() } else { 0 }
+    let edited = if n.get("edited_timestamp") is .Some(t) { t.is_str() } else { false }
+    Message {
+        id: id_at(n, "id")
+        channel_id: id_at(n, "channel_id")
+        author
+        content: text_at(n, "content")
+        timestamp: text_at(n, "timestamp")
+        edited
+        kind: number_at(n, "type")
+        nonce: text_at(n, "nonce")
+        mentions: list_at(n, "mentions", { x => User.from_json(x) })
+        attachments: list_at(n, "attachments", { x =>
+            Attachment { name: text_at(x, "filename"), url: text_at(x, "url"), size: number_at(x, "size") }
+        })
+        embeds
+        reply
+    }
+}
+
+/// Reads an array of messages, as REST returns a page of them.
+pub fn messages_from(n: std.json.DocNode) -> Vec<Message> {
+    let out: Vec<Message> = []
+    if !n.is_array() { return out }
+    let it = n.elems()
+    while it.next(n) is .Some(m) { out.push(Message.from_json(m)) }
+    out
+}
+
+/// Reads READY's data, in its classic or its compact form.
+pub fn Ready.from_json(n: std.json.DocNode) -> Ready {
+    let user = if n.get("user") is .Some(u) { User.from_json(u) } else { User {} }
+    let me = user.id
+    let guilds = list_at(n, "guilds", { g => Guild.from_json(g, me) })
+    // Compact: your own members are in a list of their own, one entry per server.
+    if n.get("merged_members") is .Some(merged) && merged.is_array() {
+        for i in 0..guilds.len() {
+            if merged.at(i) is .Some(ms) && ms.is_array() {
+                let it = ms.elems()
+                while it.next(ms) is .Some(m) {
+                    if member_id(m) == me { guilds[i].my_roles = list_at(m, "roles", { r => id_of(r) }) }
+                }
+            }
+        }
+    }
+    // Compact: people are listed once and named by ID in each direct message.
+    let users: Map<u64, User> = Map.new()
+    for u in move list_at(n, "users", { x => User.from_json(x) }) { users.insert(u.id, move u) }
+    let dms = list_at(n, "private_channels", { c =>
+        let made = Channel.from_json(c)
+        if made.recipients.is_empty() {
+            for id in list_at(c, "recipient_ids", { x => id_of(x) }) {
+                if users.get_cloned(id) is .Some(u) { made.recipients.push(u) }
+            }
+        }
+        made
+    })
+    Ready { user, guilds, dms }
+}
+
+/// What `me` may do in `c`: the server's roles, then the channel's own rules for everyone, for
+/// your roles and for you, in that order.
+pub fn Guild.permissions_in(g: Guild, c: Channel, me: u64) -> u64 {
+    if g.owner_id == me { return std.u64.MAX }
+    let base: u64 = 0
+    for r in g.roles {
+        // (The role everyone has carries the server's own ID.)
+        if r.id == g.id || g.my_roles.contains(r.id) { base |= r.permissions }
+    }
+    if base & ADMINISTRATOR != 0 { return std.u64.MAX }
+    for o in c.overwrites {
+        if !o.member && o.id == g.id { base = (base & ~o.deny) | o.allow }
+    }
+    let allow: u64 = 0
+    let deny: u64 = 0
+    for o in c.overwrites {
+        if !o.member && o.id != g.id && g.my_roles.contains(o.id) {
+            allow |= o.allow
+            deny |= o.deny
+        }
+    }
+    base = (base & ~deny) | allow
+    for o in c.overwrites {
+        if o.member && o.id == me { base = (base & ~o.deny) | o.allow }
+    }
+    base
+}
+
+/// Whether you see `c`. A server without roles (not sent yet) hides nothing.
+pub fn Guild.can_see(g: Guild, c: Channel, me: u64) -> bool {
+    g.roles.is_empty() || g.permissions_in(c, me) & VIEW_CHANNEL != 0
+}
+
+/// Whether you may write in `c`.
+pub fn Guild.can_send(g: Guild, c: Channel, me: u64) -> bool {
+    let both = VIEW_CHANNEL | SEND_MESSAGES
+    g.roles.is_empty() || g.permissions_in(c, me) & both == both
+}
