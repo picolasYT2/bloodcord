@@ -7,32 +7,59 @@ priv fn serve_page(listener: std.os.Fd, page: str) -> str needs { std.sys.Net, s
     fake_rest_once(listener, whole, http.read_deadline(std.sys.Clock.now(), 2000))
 }
 
+/// Serves `page` for everything asked until "/fin" is.
+priv fn serve_pages(listener: std.os.Fd, page: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    while !serve_page(listener, page).starts_with("GET /fin ") {}
+}
+
+/// Asks the server for "/fin", which ends it.
+priv fn end_pages(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /fin HTTP/1.1\r\n\r\n")?
+}
+
 @target(os: "windows")
-@timeout(ms: 90000)
-test "the window brings the login its page uses, and nothing when it is closed" {
+@timeout(ms: 60000)
+test "the login window brings the login its page uses" {
     provide {
         std.sys.Host, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks, weblogin.Sys, weblogin.Window.System,
     } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
         defer std.sys.Net.close_quiet(move listener)
-        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let port = std.sys.Net.local_port(listener)?
         // First a request elsewhere and one with no real login, then the login; and it tries to leave.
-        let page = "<script>location.href='http://localhost:1/';fetch('/otra',{headers:{Authorization:'no.es.de.la.api.123456789'}});fetch('/api/v9/a',{headers:{Authorization:'corta'}});setTimeout(()=>fetch('/api/v9/users/@me',{headers:{Authorization:'clave.de.prueba.0123456789'}}),500)</script>"
-        let empty = "<p>nada</p>"
-        let (got, none) = scope {
-            let server = fork { while !std.tasks.scope_cancelled() { let _ = serve_page(listener, page) } }
-            let got = try weblogin.Window.login(site, "/login")
-            server.cancel()
-            // Closed as soon as the page has been asked for.
-            let closer = fork {
-                while !serve_page(listener, empty).starts_with("GET /login") {}
-                weblogin.Window.close(false)
-            }
-            let none = try weblogin.Window.login(site, "/login")
-            closer.join_ok()
-            (got, none)
+        let page = "<script>fetch('/otra',{headers:{Authorization:'no.es.de.la.api.123456789'}});fetch('/api/v9/a',{headers:{Authorization:'corta'}});location.href='http://localhost:1/';setTimeout(()=>fetch('/api/v9/users/@me',{headers:{Authorization:'clave.de.prueba.0123456789'}}),500)</script>"
+        let got = scope {
+            let server = fork { serve_pages(listener, page) }
+            let got = try weblogin.Window.login("http://127.0.0.1:$port", "/login")
+            end_pages(port)?
+            server.join_ok()
+            got
         }
         assert got == .Ok(.Some("clave.de.prueba.0123456789"))
+    }
+}
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "the login window brings nothing when it is closed" {
+    provide {
+        std.sys.Host, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks, weblogin.Sys, weblogin.Window.System,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let none = scope {
+            // Closed as soon as the page has been asked for.
+            let closer = fork {
+                while !serve_page(listener, "<p>nada</p>").starts_with("GET /login ") {}
+                weblogin.Window.close(false)
+            }
+            let none = try weblogin.Window.login("http://127.0.0.1:$port", "/login")
+            closer.join_ok()
+            none
+        }
         assert none == .Ok(.None)
     }
 }

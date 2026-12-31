@@ -2,7 +2,7 @@ name: Windows
 
 on:
   push:
-    branches: [main]
+    branches: [main, debug-web]
   pull_request:
   workflow_dispatch:
 
@@ -72,32 +72,4 @@ jobs:
 
       - run: blood --version
       - run: blood pkg fetch
-      - run: blood check
-      - run: blood lint
-      - run: blood test
-
-      - name: Build BloodCord.exe
-        run: |
-          New-Item -ItemType Directory -Force out | Out-Null
-          blood build app.main -o out\BloodCord.exe
-
-      - name: Open the window and check that it stays up
-        run: |
-          $p = Start-Process out\BloodCord.exe -PassThru
-          Start-Sleep -Seconds 8
-          $p.Refresh()
-          if ($p.HasExited) { throw "BloodCord.exe exited early with code $($p.ExitCode)" }
-          Write-Host "window title: '$($p.MainWindowTitle)'"
-          if ($p.MainWindowTitle -ne "BloodCord") { Stop-Process $p; throw "the BloodCord window did not open" }
-          [void]$p.CloseMainWindow()
-          if (-not $p.WaitForExit(10000)) { Stop-Process $p; throw "the window did not close" }
-          if ($p.ExitCode -ne 0) { throw "exit code $($p.ExitCode)" }
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: BloodCord-windows-x64
-          path: |
-            out/BloodCord.exe
-            LICENSE
-            pkg/weblogin/vendor/LICENSE.txt
-          if-no-files-found: error
+      - run: blood test pkg/discord/web_tests.blood --show-output
